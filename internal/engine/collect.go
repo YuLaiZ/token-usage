@@ -54,7 +54,11 @@ func RunCollect(ctx context.Context, deps *Deps, usageDB *db.DB, log *slog.Logge
 	// 错误消息会进入 collection_errors.message，query 警告与 errors 表格均按
 	// 50 显示宽度截断（中文每字占 2 列），英文段必须极短以保住失败原因可见。
 	recordFailure := func(res *Result, source string, failedDates []string, stage string, cause error) {
-		wrapped := fmt.Errorf("%s %s: %w", source, stage, cause)
+		prefix := source + " "
+		if source == "antigravity" && len(req.Dates) > 0 {
+			prefix = antigravityDatedErrorPrefix
+		}
+		wrapped := fmt.Errorf("%s%s: %w", prefix, stage, cause)
 		res.Err = errors.Join(res.Err, wrapped)
 		// dates 只打摘要（数量+首尾）：周期全量复核的部分失败可能携带数十个
 		// 日期，整集打印会淹没日志；错误表仍登记完整集合。
@@ -416,6 +420,15 @@ func persistClientBatch(
 			return fmt.Errorf("%s: %w", ui.Bi("save session relations", "保存会话关系"), err)
 		}
 	}
+	// Antigravity 同事务收敛跨端副本。按日轮处理本轮同 ID 消息，全量轮还会
+	// 将已落库的独有历史消息迁到实际产出消息的赢家会话。
+	if client == "antigravity" &&
+		(len(collected.Messages) > 0 || len(collected.Sessions) > 0 || len(collected.SessionRelations) > 0) {
+		fullScan := len(req.Dates) == 0 && req.ChangedFile == ""
+		if err := convergeAntigravityClientsInBatch(ctx, tx, collected, fullScan); err != nil {
+			return fmt.Errorf("%s: %w", ui.Bi("converge antigravity clients", "收敛 Antigravity 客户端"), err)
+		}
+	}
 	if err := mimoRekey.finish(ctx, tx); err != nil {
 		return fmt.Errorf("%s: %w", ui.Bi("finish mimocode client re-key", "完成 mimocode client 重归属"), err)
 	}
@@ -487,7 +500,13 @@ func persistClientBatch(
 			if err := db.MarkCollected(ctx, tx, date, client, counts[date]); err != nil {
 				return fmt.Errorf("%s: %w", ui.Bi("update collection_log", "更新 collection_log"), err)
 			}
-			if _, err := db.ResolveErrorsByDateSource(ctx, tx, date, client); err != nil {
+			var err error
+			if client == "antigravity" && len(req.Dates) > 0 {
+				_, err = db.ResolveErrorsByDateSourceAndPrefix(ctx, tx, date, client, antigravityDatedErrorPrefix)
+			} else {
+				_, err = db.ResolveErrorsByDateSource(ctx, tx, date, client)
+			}
+			if err != nil {
 				return fmt.Errorf("%s: %w", ui.Bi("resolve historical errors", "恢复历史错误状态"), err)
 			}
 		}
@@ -497,6 +516,15 @@ func persistClientBatch(
 		// 有历史消息日期时，按日期解决会永久残留）。
 		if client == "workbuddy" && isFullWorkBuddyReview(req) {
 			if _, err := db.ResolveWorkBuddyErrorsByMessagePattern(ctx, tx); err != nil {
+				return fmt.Errorf("%s: %w", ui.Bi("resolve historical errors", "恢复历史错误状态"), err)
+			}
+		}
+		// Antigravity 无日期完整成功轮按固定前缀结案：守护进程轮询曾把瞬态错误
+		// 登记在"今天"，而按日期结案只覆盖有历史消息的日期；完整成功轮按固定
+		// 前缀结案（仅 error_type='error'，不触碰 monitor 事件）。错误登记的
+		// "antigravity " 同时匹配全量轮和带日期标记的普通采集错误。
+		if client == "antigravity" && len(req.Dates) == 0 && req.ChangedFile == "" {
+			if _, err := db.ResolveErrorsByMessagePrefixes(ctx, tx, "antigravity", []string{antigravityErrorPrefix}); err != nil {
 				return fmt.Errorf("%s: %w", ui.Bi("resolve historical errors", "恢复历史错误状态"), err)
 			}
 		}
@@ -1110,4 +1138,33 @@ func convergeClaudeClientsInBatch(ctx context.Context, tx *sql.Tx, messages []mo
 	}
 	stats, err := db.ConvergeClaudeClient(ctx, tx, plan)
 	return stats, len(msgConflicts) + len(sessConflicts), err
+}
+
+// convergeAntigravityClientsInBatch 构造 Antigravity 三端本轮产出的「id → 目标端」
+// 收敛目标，供 db.ConvergeAntigravityClient 在同一事务内删除旧端的同 id 旧行：
+//   - 消息目标来自本轮 Messages（id → 消息落库端）；
+//   - 会话目标严格合并自 Sessions 与 SessionRelations；SessionMetaUpdates 刻意
+//     不参与——它是 UPDATE-only 通道，只更新已存在行、不建行，把它当目标会误删
+//     旧端仍有历史消息引用的会话行。
+func convergeAntigravityClientsInBatch(ctx context.Context, tx *sql.Tx, collected collector.CollectResult, fullScan bool) error {
+	messageTargets := make([]db.AntigravityConvergeTarget, 0, len(collected.Messages))
+	for _, m := range collected.Messages {
+		messageTargets = append(messageTargets, db.AntigravityConvergeTarget{ID: m.ID, TargetClient: m.Client})
+	}
+	sessionTargets := make([]db.AntigravityConvergeTarget, 0, len(collected.Sessions)+len(collected.SessionRelations))
+	var migrateSessions map[string]struct{}
+	if fullScan {
+		migrateSessions = make(map[string]struct{}, len(collected.Sessions))
+	}
+	for _, s := range collected.Sessions {
+		sessionTargets = append(sessionTargets, db.AntigravityConvergeTarget{ID: s.ID, TargetClient: s.Client})
+		if fullScan {
+			migrateSessions[s.ID] = struct{}{}
+		}
+	}
+	for _, s := range collected.SessionRelations {
+		sessionTargets = append(sessionTargets, db.AntigravityConvergeTarget{ID: s.ID, TargetClient: s.Client})
+	}
+	_, err := db.ConvergeAntigravityClient(ctx, tx, messageTargets, sessionTargets, migrateSessions)
+	return err
 }

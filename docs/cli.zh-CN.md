@@ -197,11 +197,11 @@ token-usage collect retry
 | `collect [日期]` | 对所有已启用客户端做一次增量采集（今天或指定日期），过程中同步读取 router 日志并回填归因 | `--client`、`--force` |
 | `collect all` | 两阶段全采：阶段 A 逐个 client 扫描全历史 messages，且不读取 `collection_log`（单 client 失败不阻断其他）；阶段 B 对配置了 router 的 client 全量回填归因。消息按 `(client, id)` 幂等 UPSERT，可安全重复执行。 | `--client` |
 | `collect router --client <name>` | 仅 router 全量回填，不调用 client collector、不写 `collection_log`/`collection_errors`、不推进 cursor | `--client`（**必填**） |
-| `collect retry` | 重试 `collection_errors` 中未解决记录，按 (date, source) 分组逐组重采 | `--client` |
+| `collect retry` | 按日期和来源重试 `collection_errors` 中的未解决记录。Antigravity 全量采集失败时，重试覆盖全部日期 | `--client` |
 
 标志：
 
-- `--client <name>`：限定单客户端（必须是配置中存在且 `enabled=true` 的；不存在报「未知客户端」，已禁用报「已禁用」）。有效值即配置中的 client 段名（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`）。
+- `--client <name>`：限定单客户端（必须是配置中存在且 `enabled=true` 的；不存在报「未知客户端」，已禁用报「已禁用」）。有效值即配置中的 client 段名（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`；`antigravity` 一个键一次采集 Antigravity App/CLI/IDE 三端）。
 - `--force`（仅 `collect [日期]` 本身）：强制重新采集，忽略 `collection_log` 去重。子命令不接受此标志。
 
 要点：
@@ -334,7 +334,7 @@ columns = ["requests", "input", "output", "total", "cache_hit"]
 | `speed` | Speed (est) / 速度(估) | 1000 × Σ output / Σ duration，与平均时长同一有效请求集合（见下方说明） |
 
 - **适用范围**：布局作用于 `query client`、`model`、`provider`、`project`、`day`、`month`、`hour`、`weekday`、`session`，以及裸 query、具名视图（`query <name>` / `query custom <name>`）与组合查询展开的每张表，外加对应的 `watch` 帧（其视图表与 `query` 走同一执行链；`watch --by summary` 保持完整纵向摘要）。`query summary` 不适用——它保持完整纵向摘要（含 Cache Create）；`query list` 不渲染数据表。维度列始终显示在每张表左侧（session 表固定先显示 Client/Project/Title/Duration），不参与布局。
-- **估算时长列**：`avg_dur` 与 `speed` 由 Claude / Codex 会话日志估算——时长覆盖含等待首 token 的请求全程，只有记录了估算的请求参与统计（output ≥ 200 token 且时长在 1s–1h 之间）。没有有效样本的分组显示 `—` 而非 0。两列按可加分量（时长和 / 有效请求数 / 有效 output 和）聚合，合并行与总计先合并分量再计算，绝不平均平均值。该列出现前采集的请求未记录时长、显示 `—`；重新采集对应客户端即可自然补齐。
+- **估算时长列**：`avg_dur` 与 `speed` 由 Claude / Codex 会话日志估算，Antigravity 则取客户端原生时长记录而非估算——时长覆盖含等待首 token 的请求全程，只有记录了时长的请求参与统计（output ≥ 200 token 且时长在 1s–1h 之间）。没有有效样本的分组显示 `—` 而非 0。两列按可加分量（时长和 / 有效请求数 / 有效 output 和）聚合，合并行与总计先合并分量再计算，绝不平均平均值。该列出现前采集的请求未记录时长、显示 `—`；重新采集对应客户端即可自然补齐。
 - **默认值**：缺失 `[query.output]` 或缺失 `columns` 时使用 `requests, input, output, cache_read, reasoning, total, cache_hit` 七列，升级后既有配置与输出保持不变。`cache_create`、`avg_dur`、`speed` 为可选但默认隐藏的指标；`cache_create` 始终计入缓存命中率分母，显示或隐藏都不改变任何统计值、排序与总计。
 - **校验规则**：`query.output` 必须是表且只允许 `columns` 一个子键；数组非空、元素为上表中的字符串、不得重复（元素首尾空格自动去除）。空数组不是「恢复默认」——恢复默认应删除 `query.output`（或 `query.output.columns`）。错误会报出完整配置路径与具体值。`config set` 不支持写入 `query.output.columns`，请使用 TUI 的 Output columns 页或手工编辑 TOML。
 - **错误边界**：无关的视图定义错误（`subqueries`/`groups`/`default`）不阻断九个受布局影响的静态表格命令——合法布局仍生效。`query.output` 自身不合法时，这九个命令在打开数据库前失败。顶层 query 问题（`[query]` 与 `[Query]` 并存、根值非表）下静态表格命令静默回退默认七列，裸 query、具名视图与 `query list` 仍按既有定位错误失败。TUI 保存始终执行完整 query 校验。
@@ -371,7 +371,7 @@ token-usage errors [DATE|DATE-DATE]
 
 标志：
 
-- `--source <name>`：按数据源过滤（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`）。
+- `--source <name>`：按数据源过滤（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`）。
 - `--unresolved`：只看未解决。
 - `--format <fmt>`：输出格式，`table`（默认，框线表加重试提示）或 `json`；非法值在打开数据库之前即被拒绝。
 
@@ -519,7 +519,7 @@ token-usage config set <key> <value> --confirm-migrate   # 仅迁移 data_dir �
 
 `log.dir` 先忽略前后空白再展开 `~`；纯空白值使用 `<data_dir>/logs`。目录名内部的空格保留。运行时日志、自启定义和 daemon 兜底输出遵守相同规则，原始配置值保持不变。
 
-受支持 client 为 `claude`、`opencode`、`codex`、`mimocode`、`workbuddy`、`zcode`、`autoclaw`、`dsh`。path key 分别为：Claude `projects_dir`；OpenCode `db`；Codex `state_dir`/`sessions_dir`；`mimocode` `db`（Xiaomi MiMo Desktop 与 MiMo Code CLI 共用同一库）；WorkBuddy `db`/`projects_dir`；ZCode `db`；AutoClaw `sessions_dir`；DSH `sessions_dir`。
+受支持 client 为 `claude`、`opencode`、`codex`、`mimocode`、`workbuddy`、`zcode`、`autoclaw`、`dsh`、`antigravity`。path key 分别为：Claude `projects_dir`；OpenCode `db`；Codex `state_dir`/`sessions_dir`；`mimocode` `db`（Xiaomi MiMo Desktop 与 MiMo Code CLI 共用同一库）；WorkBuddy `db`/`projects_dir`；ZCode `db`；AutoClaw `sessions_dir`；DSH `sessions_dir`；Antigravity `app_dir`/`cli_dir`/`ide_dir`（一个键覆盖 Antigravity App/CLI/IDE 三端）；`cli_dir` 还会自动纳入伴生目录（发现规则见[架构设计](architecture.zh-CN.md)）。
 
 Claude 的 `projects_dir` 仍是唯一配置根（语义不变）；在此基础上采集器自动扫描 CC Switch 的各账号会话目录（`~/.cc-switch/claude-accounts/*/config/projects`，CC Switch 4.0.21+ 多账号「Open Terminal」的会话写在彼处）——无需配置，目录不存在时静默跳过。daemon 的 watcher 同样监视账号根，账号会话在运行期即有增量采集。其他手动迁移的 `CLAUDE_CONFIG_DIR` 位置不在覆盖范围。
 
@@ -627,7 +627,7 @@ autostart 只表达「下次登录/重启是否自动启动」，与当前 daemo
 1. 等待 analyzer 所有 monitor 就绪（ready barrier）；ctx 取消则不写 state、不 catch-up。
 2. 写 ready state（`monitor_ready=true, catch_up=pending`）。
 3. 写 running state（`catch_up=running`）；写入失败时记录日志并继续，不停止 daemon。
-4. 顺序 Submit catch-up 请求：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 走增量 cursor；claude/workbuddy/autoclaw/dsh 无日期扫现存 JSONL；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。
+4. 顺序 Submit catch-up 请求：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 走增量 cursor；claude/workbuddy/autoclaw/dsh/antigravity 无日期扫现存 JSONL；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。
 5. 写 final state：0 失败 = `succeeded`，否则 = `failed` + 准确失败数。
 
 catch-up 经 analyzer 的串行化锁 Submit（与实时触发同一路径，保证顺序与互斥）。因此只要 daemon 成功启动并完成 catch-up，daemon stop→collect→daemon start 之间产生的增量数据会被补采，不会因「监听未就绪」而遗漏。catch-up 部分失败会在 `daemon status` 与 `errors` 中体现。

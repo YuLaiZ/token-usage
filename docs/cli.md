@@ -197,11 +197,11 @@ token-usage collect retry
 | `collect [date]` | Incrementally collects all enabled clients for today or a specified date; reads router logs and backfills attribution during collection. | `--client`, `--force` |
 | `collect all` | Two-phase full collection: phase A scans all historical `messages` client by client without consulting `collection_log` (failure of one client does not stop the others); phase B fully backfills attribution for clients with a router configured. Messages use idempotent `(client, id)` UPSERT, so it is safe to rerun. | `--client` |
 | `collect router --client <name>` | Full router backfill only: does not call client collectors, write `collection_log`/`collection_errors`, or advance a cursor. | `--client` (**required**) |
-| `collect retry` | Retries unresolved `collection_errors` records, recollecting each `(date, source)` group. | `--client` |
+| `collect retry` | Retries unresolved `collection_errors` by date and source. A failed full Antigravity scan is retried across all dates. | `--client` |
 
 Flags:
 
-- `--client <name>`: limits work to one client. The client must exist in configuration and have `enabled=true`; an unknown client and a disabled client each produce a distinct error. Valid values are the configured client-section names: `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, and `dsh`.
+- `--client <name>`: limits work to one client. The client must exist in configuration and have `enabled=true`; an unknown client and a disabled client each produce a distinct error. Valid values are the configured client-section names: `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, and `antigravity` (one key collects the Antigravity App, CLI, and IDE surfaces together).
 - `--force` (only on `collect [date]` itself): forces recollection and ignores `collection_log` deduplication. Subcommands do not accept this flag.
 
 Key points:
@@ -334,7 +334,7 @@ columns = ["requests", "input", "output", "total", "cache_hit"]
 | `speed` | Speed (est) / 速度(估) | 1000 × Σ output / Σ duration over the same set of requests (see below) |
 
 - **Scope**: the layout applies to `query client`, `model`, `provider`, `project`, `day`, `month`, `hour`, `weekday`, `session`, and every table of the bare query, named views (`query <name>` / `query custom <name>`), and groups, plus the matching `watch` frames (their view tables run the same execution chain as `query`; `watch --by summary` keeps the complete vertical summary). `query summary` is not covered — it keeps its complete vertical summary, including Cache Create; `query list` renders no data table. Dimension columns are always shown on the left of each table (the session table always shows Client/Project/Title/Duration first) and never take part in the layout.
-- **Estimated duration columns**: `avg_dur` and `speed` are estimated from Claude and Codex session logs — the duration covers the whole request including the wait for the first token, and only requests with a recorded estimate take part (output ≥ 200 tokens and duration between 1s and 1h). Groups without any such request show `—` instead of 0. Both columns are aggregated from additive components (duration sum / count / output sum), so merged rows and totals are computed from the components and never from averaged averages. Requests collected before this column existed record no duration and show `—`; recollecting the affected client backfills them.
+- **Estimated duration columns**: `avg_dur` and `speed` are estimated from Claude and Codex session logs, while Antigravity contributes its client-native duration records instead of estimates — the duration covers the whole request including the wait for the first token, and only requests with a recorded duration take part (output ≥ 200 tokens and duration between 1s and 1h). Groups without any such request show `—` instead of 0. Both columns are aggregated from additive components (duration sum / count / output sum), so merged rows and totals are computed from the components and never from averaged averages. Requests collected before this column existed record no duration and show `—`; recollecting the affected client backfills them.
 - **Default**: when `[query.output]` or `columns` is missing, the seven columns `requests, input, output, cache_read, reasoning, total, cache_hit` are used, so existing configs and outputs stay identical after an upgrade. `cache_create`, `avg_dur`, and `speed` are selectable but hidden by default; `cache_create` always counts toward the Cache Hit denominator, so hiding or showing it never changes any statistic, sort order, or total.
 - **Validation**: `query.output` must be a table whose only key is `columns`; the array must be non-empty, its elements strings from the table above, without duplicates (whitespace around an element is trimmed). An empty array is not "restore defaults" — remove `query.output` (or `query.output.columns`) to restore the default layout. Errors are reported with the full config path and the offending value. `config set` cannot write `query.output.columns`; use the TUI Output columns page or edit the TOML by hand.
 - **Error boundary**: unrelated view-definition errors (`subqueries`/`groups`/`default`) never block the nine layout-affected static table commands — a valid layout still applies. An invalid `query.output` itself fails those nine commands before the database is opened. A top-level query problem (`[query]` alongside `[Query]`, or a non-table root) silently falls back to the default seven columns for the static table commands, while the bare query, named views, and `query list` keep failing with the existing localized errors. TUI saves always run the full query validation.
@@ -371,7 +371,7 @@ The date argument accepts the same forms as `collect`/`query`: a single `YYYYMMD
 
 Flags:
 
-- `--source <name>`: filters by data source (`claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, or `dsh`).
+- `--source <name>`: filters by data source (`claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, or `antigravity`).
 - `--unresolved`: shows unresolved errors only.
 - `--format <fmt>`: output format, `table` (default, the framed table with the retry hint) or `json`. Invalid values are rejected before the database opens.
 
@@ -519,7 +519,7 @@ token-usage config set <key> <value> --confirm-migrate   # only when migrating d
 
 `log.dir` ignores leading and trailing whitespace before expanding `~`; whitespace-only values use `<data_dir>/logs`. Spaces inside a directory name are preserved. This rule is shared by runtime logging, autostart definitions, and daemon fallback output; the raw configuration value is preserved.
 
-Supported clients are `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, and `dsh`. Their path keys are: Claude `projects_dir`; OpenCode `db`; Codex `state_dir`/`sessions_dir`; `mimocode` `db` (one database shared by Xiaomi MiMo Desktop and MiMo Code CLI); WorkBuddy `db`/`projects_dir`; ZCode `db`; AutoClaw `sessions_dir`; DSH `sessions_dir`.
+Supported clients are `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, and `antigravity`. Their path keys are: Claude `projects_dir`; OpenCode `db`; Codex `state_dir`/`sessions_dir`; `mimocode` `db` (one database shared by Xiaomi MiMo Desktop and MiMo Code CLI); WorkBuddy `db`/`projects_dir`; ZCode `db`; AutoClaw `sessions_dir`; DSH `sessions_dir`; Antigravity `app_dir`/`cli_dir`/`ide_dir` (one key covering the Antigravity App, CLI, and IDE surfaces); `cli_dir` also picks up companion directories automatically (see [Architecture](architecture.md)).
 
 Claude's `projects_dir` remains the single configured root (its semantics are unchanged); on top of it the collector automatically scans CC Switch's per-account session directories (`~/.cc-switch/claude-accounts/*/config/projects`, where CC Switch 4.0.21+ multi-account "Open Terminal" sessions are written) — no configuration needed and silent when absent. The daemon watcher also watches the account root, so account sessions get runtime incremental collection. Other manually relocated `CLAUDE_CONFIG_DIR` locations are not covered.
 
@@ -627,7 +627,7 @@ Ordering contract (`daemon.startupCoordinator`):
 1. Wait for every analyzer monitor to be ready (ready barrier); if the context is canceled, write no state and perform no catch-up.
 2. Write ready state (`monitor_ready=true, catch_up=pending`).
 3. Write running state (`catch_up=running`); if the write fails, log it and continue without stopping the daemon.
-4. Submit catch-up requests in order: enabled client names ascend; each client first gets a client-source request (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh scan existing JSONL without a date; Codex does state incremental collection first and then a full rollout scan), then receives its router incremental request if configured.
+4. Submit catch-up requests in order: enabled client names ascend; each client first gets a client-source request (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh/antigravity scan existing JSONL without a date; Codex does state incremental collection first and then a full rollout scan), then receives its router incremental request if configured.
 5. Write final state: zero failures means `succeeded`; otherwise `failed` with the exact failure count.
 
 Catch-up is submitted through the analyzer serialization lock (the same path as real-time triggers, guaranteeing ordering and mutual exclusion). Therefore, if the daemon starts successfully and completes catch-up, incremental data generated between daemon stop → collect → daemon start is collected and is not missed because monitoring was not ready. Partial catch-up failures appear in `daemon status` and `errors`.

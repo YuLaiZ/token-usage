@@ -90,7 +90,7 @@ func (p *clientsPage) View() string {
 		if c.Router != "" {
 			router = c.Router
 		}
-		s += fmt.Sprintf("%s%s %s %s %s\n", cur, mark, pad(name, 10), ui.Bi("Router:", "路由:"), router)
+		s += fmt.Sprintf("%s%s %s %s %s\n", cur, mark, pad(name, 12), ui.Bi("Router:", "路由:"), router)
 	}
 	if len(p.names) == 0 {
 		s += "  (" + ui.Bi("no configured clients", "无已配置客户端") + ")\n"

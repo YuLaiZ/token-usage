@@ -9,14 +9,15 @@ package model
 // 新增客户端（尤其新的 JSONL watcher）时必须在此登记；analyzer 的
 // TestJSONLMonitorClientsHaveDisplayNames 会在遗漏时转红。
 var clientKeyDisplayNames = map[string]string{
-	"claude":    "Claude",
-	"codex":     "Codex",
-	"workbuddy": "WorkBuddy",
-	"autoclaw":  "Zhipu-AutoClaw",
-	"dsh":       "DeepSeek Harness",
-	"opencode":  "OpenCode",
-	"zcode":     "ZCode",
-	"mimocode":  "MiMo Code",
+	"claude":      "Claude",
+	"codex":       "Codex",
+	"workbuddy":   "WorkBuddy",
+	"autoclaw":    "Zhipu-AutoClaw",
+	"dsh":         "DeepSeek Harness",
+	"opencode":    "OpenCode",
+	"zcode":       "ZCode",
+	"mimocode":    "MiMo Code",
+	"antigravity": "Antigravity",
 }
 
 // ClientKeyDisplayName 返回配置键的展示名；未知键原样返回（不隐藏原始键，

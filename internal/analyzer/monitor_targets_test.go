@@ -13,7 +13,7 @@ import (
 )
 
 // HasMonitorTargets 必须与 setupFromConfig 的实际装配一致：谓词 true ⇔
-// watchers+pollers > 0。两处判定漂移会让 start 前置拦截误放行/误拦截。
+// watchers+pollers+periodicSubmitters > 0。两处判定漂移会让 start 前置拦截误放行/误拦截。
 func TestHasMonitorTargetsMatchesAssembly(t *testing.T) {
 	cases := []struct {
 		name string
@@ -72,15 +72,25 @@ func TestHasMonitorTargetsMatchesAssembly(t *testing.T) {
 				"cc_switch": {},
 			},
 		}},
+		{"antigravity client enabled", &config.Config{
+			Clients: map[string]config.Client{
+				"antigravity": {Enabled: true},
+			},
+		}},
+		{"antigravity client disabled", &config.Config{
+			Clients: map[string]config.Client{
+				"antigravity": {Enabled: false},
+			},
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			predicate := HasMonitorTargets(tc.cfg)
 			a := NewFromConfig(tc.cfg, func(context.Context, string, collector.CollectRequest) error { return nil },
 				slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second)
-			assembled := len(a.jsonlWatchers)+len(a.sqlitePollers) > 0
+			assembled := len(a.jsonlWatchers)+len(a.sqlitePollers)+len(a.periodicSubmitters) > 0
 			if predicate != assembled {
-				t.Errorf("HasMonitorTargets=%v 与装配结果 watchers+pollers>0=%v 不一致（两处判定漂移）", predicate, assembled)
+				t.Errorf("HasMonitorTargets=%v 与装配结果 watchers+pollers+periodicSubmitters>0=%v 不一致（两处判定漂移）", predicate, assembled)
 			}
 		})
 	}

@@ -45,8 +45,8 @@ func loadEffectiveConfigForTest(cfgPath, home string) (*config.Config, error) {
 
 // TestCatchUpRequestsFor_FourSourceMatrix 验证请求矩阵：
 //   - opencode/zcode/mimocode：单请求 Incremental=true（SQLite cursor 继续）
-//   - claude/workbuddy/autoclaw：单请求无日期扫描现存 JSONL（Incremental=false，Dates 空，
-//     ScanExistingJSONL=true——现存 JSONL 全扫的显式合同）
+//   - claude/workbuddy/autoclaw/antigravity：单请求无日期扫描现存 JSONL（Incremental=false，
+//     Dates 空，ScanExistingJSONL=true——现存 JSONL 全扫的显式合同）
 //   - codex：两个请求——先 Incremental=true（state cursor），再无日期全扫 rollout JSONL
 //     （ScanExistingJSONL=true）
 //   - router：不在本函数产出，由 coordinator 单独处理（Source=router, Incremental=true）
@@ -63,6 +63,7 @@ func TestCatchUpRequestsFor_FourSourceMatrix(t *testing.T) {
 		{"claude", 1, []bool{false}, []bool{true}},
 		{"workbuddy", 1, []bool{false}, []bool{true}},
 		{"autoclaw", 1, []bool{false}, []bool{true}},
+		{"antigravity", 1, []bool{false}, []bool{true}},
 		{"codex", 2, []bool{true, false}, []bool{false, true}}, // state incremental → rollout full scan
 	}
 	for _, tc := range cases {
@@ -83,10 +84,17 @@ func TestCatchUpRequestsFor_FourSourceMatrix(t *testing.T) {
 					t.Errorf("%s req[%d].Source = router, want client-source", tc.client, i)
 				}
 			}
-			// 无日期扫描请求的 Dates 必为空（claude/workbuddy/autoclaw/codex full scan）
-			if tc.client == "claude" || tc.client == "workbuddy" || tc.client == "autoclaw" {
+			// 无日期扫描现存 JSONL 的完整请求形态：client 源、Dates 空、ChangedFile 空
+			//（claude/workbuddy/autoclaw/antigravity/codex full scan）
+			if tc.client == "claude" || tc.client == "workbuddy" || tc.client == "autoclaw" || tc.client == "antigravity" {
+				if reqs[0].Source != collector.CollectSourceClient {
+					t.Errorf("%s: Source = %q, want client", tc.client, reqs[0].Source)
+				}
 				if len(reqs[0].Dates) != 0 {
 					t.Errorf("%s: Dates should be empty for no-date scan, got %v", tc.client, reqs[0].Dates)
+				}
+				if reqs[0].ChangedFile != "" {
+					t.Errorf("%s: ChangedFile should be empty for no-date scan, got %q", tc.client, reqs[0].ChangedFile)
 				}
 			}
 		})
@@ -120,7 +128,7 @@ func TestCatchUpRequestsFor_CodexTwoSerialIncrementalThenFullScan(t *testing.T) 
 
 // TestCatchUpRequestsFor_ScanExistingJSONLSingleProducer 入口区分的负向锚点：
 // ScanExistingJSONL 是 daemon startup catch-up 现存 JSONL 全扫的显式合同，
-// 唯一置 true 的生产点是本函数（codex rollout 全扫 + claude/workbuddy/autoclaw 全扫）。
+// 唯一置 true 的生产点是本函数（codex rollout 全扫 + claude/workbuddy/autoclaw/antigravity 全扫）。
 // 非 catch-up 入口（CLI collect Dates 形态、collect all、collect retry、ChangedFile 事件、
 // SQLite poller Incremental 形态）全部不得携带该标志——它们的 CollectRequest 构造点为
 // 无标志字面量（internal/cli/collect.go、internal/engine/retry.go、internal/analyzer/），

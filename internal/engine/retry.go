@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/YuLaiZ/token-usage/internal/collector"
@@ -16,20 +17,38 @@ import (
 	"github.com/YuLaiZ/token-usage/internal/ui"
 )
 
-// retryGroup 按 (date, source) 分组的重试单元
+const (
+	antigravityErrorPrefix = "antigravity "
+	// 带日期的失败有独立标记。已有的无标记错误可能来自历史全量轮。
+	antigravityDatedErrorPrefix = antigravityErrorPrefix + "[date] "
+)
+
+// retryGroup 按 (date, source) 分组；Antigravity 需要全量补采时 date 为空。
 type retryGroup struct {
 	date   string
 	source string
 }
 
 func groupByDateSource(errs []model.CollectionError) []retryGroup {
-	seen := make(map[string]bool)
+	fullAntigravity := false
+	for _, e := range errs {
+		if e.Source == "antigravity" && strings.HasPrefix(e.Message, antigravityErrorPrefix) &&
+			!strings.HasPrefix(e.Message, antigravityDatedErrorPrefix) {
+			fullAntigravity = true
+			break
+		}
+	}
+
+	seen := make(map[retryGroup]bool)
 	var groups []retryGroup
 	for _, e := range errs {
-		key := e.Date + "|" + e.Source
-		if !seen[key] {
-			seen[key] = true
-			groups = append(groups, retryGroup{date: e.Date, source: e.Source})
+		group := retryGroup{date: e.Date, source: e.Source}
+		if fullAntigravity && e.Source == "antigravity" {
+			group.date = ""
+		}
+		if !seen[group] {
+			seen[group] = true
+			groups = append(groups, group)
 		}
 	}
 	sort.Slice(groups, func(i, j int) bool {
@@ -97,40 +116,52 @@ func RunRetryWithDepsContext(ctx context.Context, deps *Deps, usageDB *db.DB, cl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		fullAntigravity := group.source == "antigravity" && group.date == ""
+		dateLabel := group.date
+		if fullAntigravity {
+			dateLabel = ui.Bi("all dates", "全部日期")
+		}
 		// 未知或禁用 collector 没有发生真实采集，不递增 retry_count。
 		if !hasCollector(deps, group.source) || !collectorEnabled(deps, group.source) {
 			if out != nil {
-				fmt.Fprintf(out, "✗ %s (%s): %s\n", group.source, group.date,
+				fmt.Fprintf(out, "✗ %s (%s): %s\n", group.source, dateLabel,
 					ui.Bi("source missing or disabled, retry skipped", "数据源不存在或未启用，未执行重试"))
 			}
 			retryFailed++
 			continue
 		}
-		updated, err := db.IncrementRetryCountByDateSource(ctx, usageDB, group.date, group.source)
+		var updated int64
+		retryReq := collector.CollectRequest{}
+		if fullAntigravity {
+			updated, err = db.IncrementRetryCountBySource(ctx, usageDB, group.source)
+		} else {
+			retryReq.Dates = []string{group.date}
+			updated, err = db.IncrementRetryCountByDateSource(ctx, usageDB, group.date, group.source)
+		}
 		if err != nil {
-			log.Error("atomic retry count update failed", "client", group.source, "date", group.date, "error", err)
+			log.Error("atomic retry count update failed", "client", group.source, "date", dateLabel, "error", err)
 			retryFailed++
 			continue
 		}
 		if updated == 0 {
 			// 查询后到执行前记录已被其他成功采集解决；不再重复采集。
 			if out != nil {
-				fmt.Fprintf(out, "- %s (%s): %s\n", group.source, group.date,
+				fmt.Fprintf(out, "- %s (%s): %s\n", group.source, dateLabel,
 					ui.Bi("error already resolved by another collection, skipping", "错误已被其他采集恢复，跳过"))
 			}
 			retrySuccess++
 			continue
 		}
 
-		log.Info("retrying collection", "client", group.source, "date", group.date)
-		result := RunCollect(ctx, deps, usageDB, log, nil, group.source,
-			collector.CollectRequest{Dates: []string{group.date}}, false, false) // 失败时不新增错误；成功时 RunCollect 自动解决同组错误
+		log.Info("retrying collection", "client", group.source, "date", dateLabel)
+		// 失败时不新增错误；成功时 RunCollect 在写入事务内结案。
+		result := RunCollect(ctx, deps, usageDB, log, nil, group.source, retryReq, false, false)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if result.Complete() {
 			if out != nil {
-				fmt.Fprintf(out, "✓ %s (%s): %s\n", group.source, group.date,
+				fmt.Fprintf(out, "✓ %s (%s): %s\n", group.source, dateLabel,
 					ui.Bi("retry succeeded", "重试成功"))
 			}
 			retrySuccess++
@@ -140,7 +171,7 @@ func RunRetryWithDepsContext(ctx context.Context, deps *Deps, usageDB *db.DB, cl
 				reason = errors.New(ui.Bi("collection not fully executed", "采集未完整执行"))
 			}
 			if out != nil {
-				fmt.Fprintf(out, "✗ %s (%s): %s: %v\n", group.source, group.date,
+				fmt.Fprintf(out, "✗ %s (%s): %s: %v\n", group.source, dateLabel,
 					ui.Bi("retry failed", "重试失败"), reason)
 			}
 			retryFailed++

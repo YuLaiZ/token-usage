@@ -23,6 +23,11 @@ const (
 	// ClientDSH 是 DeepSeek Harness 的正式 client 名（配置 key 为 "dsh"）。
 	// 落库时 messages.client/sessions.client 使用该显示名，不用配置 key。
 	ClientDSH = "DeepSeek Harness"
+	// Antigravity 三端共用配置 key "antigravity"，按会话数据根目录
+	// （app_dir/cli_dir/ide_dir）分别归属 App/CLI/IDE 三个正式 client 落库。
+	ClientAntigravityApp = "Antigravity App"
+	ClientAntigravityCLI = "Antigravity CLI"
+	ClientAntigravityIDE = "Antigravity IDE"
 )
 
 // LegacyClientXiaomiMiMoCode 是 v0.1.10 及之前版本写入 messages/sessions 的
@@ -66,27 +71,33 @@ func ClientDisplayName(c string) string {
 }
 
 const (
-	RawClientClaudeCode    = "claude_code"
-	RawClientClaudeDesktop = "claude_desktop"
-	RawClientOpenCode      = "opencode"
-	RawClientCodexCLI      = "codex_cli"
-	RawClientCodexApp      = "codex_app"
-	RawClientWorkBuddy     = "workbuddy"
-	RawClientZCode         = "zcode"
-	RawClientZhipuAutoClaw = "zhipu_autoclaw"
-	RawClientMimoCode      = "mimocode"
+	RawClientClaudeCode     = "claude_code"
+	RawClientClaudeDesktop  = "claude_desktop"
+	RawClientOpenCode       = "opencode"
+	RawClientCodexCLI       = "codex_cli"
+	RawClientCodexApp       = "codex_app"
+	RawClientWorkBuddy      = "workbuddy"
+	RawClientZCode          = "zcode"
+	RawClientZhipuAutoClaw  = "zhipu_autoclaw"
+	RawClientMimoCode       = "mimocode"
+	RawClientAntigravityApp = "antigravity_app"
+	RawClientAntigravityCLI = "antigravity_cli"
+	RawClientAntigravityIDE = "antigravity_ide"
 )
 
 var RawClientToClient = map[string]string{
-	RawClientClaudeCode:    ClientClaudeCode,
-	RawClientClaudeDesktop: ClientClaudeDesktop,
-	RawClientOpenCode:      ClientOpenCode,
-	RawClientCodexCLI:      ClientCodexCLI,
-	RawClientCodexApp:      ClientCodexApp,
-	RawClientWorkBuddy:     ClientWorkBuddy,
-	RawClientZCode:         ClientZCode,
-	RawClientZhipuAutoClaw: ClientZhipuAutoClaw,
-	RawClientMimoCode:      ClientMiMoCode,
+	RawClientClaudeCode:     ClientClaudeCode,
+	RawClientClaudeDesktop:  ClientClaudeDesktop,
+	RawClientOpenCode:       ClientOpenCode,
+	RawClientCodexCLI:       ClientCodexCLI,
+	RawClientCodexApp:       ClientCodexApp,
+	RawClientWorkBuddy:      ClientWorkBuddy,
+	RawClientZCode:          ClientZCode,
+	RawClientZhipuAutoClaw:  ClientZhipuAutoClaw,
+	RawClientMimoCode:       ClientMiMoCode,
+	RawClientAntigravityApp: ClientAntigravityApp,
+	RawClientAntigravityCLI: ClientAntigravityCLI,
+	RawClientAntigravityIDE: ClientAntigravityIDE,
 }
 
 // ClientToDisplayNames 配置 key（cfg.Clients map key，如 "claude"）→ 显示名列表的映射。
@@ -115,6 +126,9 @@ var ClientToDisplayNames = map[string][]string{
 	// 才归 Desktop，其余默认 MiMo Code）。
 	"mimocode": {ClientMiMoCode, ClientMiMoDesktop},
 	"dsh":      {ClientDSH},
+	// antigravity 一个 key 覆盖 App/CLI/IDE 三端；会话按所属数据根目录
+	// （app_dir/cli_dir/ide_dir）归属对应正式 client 落库。
+	"antigravity": {ClientAntigravityApp, ClientAntigravityCLI, ClientAntigravityIDE},
 }
 
 type Message struct {

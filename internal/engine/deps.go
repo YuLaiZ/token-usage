@@ -48,6 +48,7 @@ func NewDeps(cfg *config.Config) *Deps {
 			collector.NewAutoClawCollector(cfg),
 			collector.NewMimoCodeCollector(cfg),
 			collector.NewDSHCollector(cfg),
+			collector.NewAntigravityCollector(cfg),
 		},
 		routers: routers,
 	}
@@ -83,8 +84,8 @@ func (r Result) Complete() bool {
 // RunRetryWithDepsContext 共用，避免支持列表两处文案漂移）。
 func unknownClientError(client string) error {
 	return errors.New(ui.Bi(
-		fmt.Sprintf("unknown client: %s (supported: claude, opencode, codex, mimocode, workbuddy, zcode, autoclaw, dsh)", client),
-		fmt.Sprintf("未知客户端: %s（支持: claude, opencode, codex, mimocode, workbuddy, zcode, autoclaw, dsh）", client)))
+		fmt.Sprintf("unknown client: %s (supported: claude, opencode, codex, mimocode, workbuddy, zcode, autoclaw, dsh, antigravity)", client),
+		fmt.Sprintf("未知客户端: %s（支持: claude, opencode, codex, mimocode, workbuddy, zcode, autoclaw, dsh, antigravity）", client)))
 }
 
 // ValidateResult 校验采集结果语义

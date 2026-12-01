@@ -93,6 +93,40 @@ func TestRawClientToClient_MimoCode(t *testing.T) {
 	}
 }
 
+// TestRawClientToClient_Antigravity 固定 antigravity 三端 raw client 值与正式
+// client 名：三端共用配置 key "antigravity"，落库按所属数据根目录分别归属
+// App/CLI/IDE 三个正式 client，raw 值与显示名不得漂移。
+func TestRawClientToClient_Antigravity(t *testing.T) {
+	tests := []struct {
+		raw      string
+		expected string
+	}{
+		{RawClientAntigravityApp, ClientAntigravityApp},
+		{RawClientAntigravityCLI, ClientAntigravityCLI},
+		{RawClientAntigravityIDE, ClientAntigravityIDE},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			got, ok := RawClientToClient[tt.raw]
+			if !ok {
+				t.Fatalf("RawClientToClient[%q] not found", tt.raw)
+			}
+			if got != tt.expected {
+				t.Errorf("RawClientToClient[%q] = %q, want %q", tt.raw, got, tt.expected)
+			}
+		})
+	}
+	if RawClientAntigravityApp != "antigravity_app" {
+		t.Errorf("RawClientAntigravityApp = %q, want %q", RawClientAntigravityApp, "antigravity_app")
+	}
+	if RawClientAntigravityCLI != "antigravity_cli" {
+		t.Errorf("RawClientAntigravityCLI = %q, want %q", RawClientAntigravityCLI, "antigravity_cli")
+	}
+	if RawClientAntigravityIDE != "antigravity_ide" {
+		t.Errorf("RawClientAntigravityIDE = %q, want %q", RawClientAntigravityIDE, "antigravity_ide")
+	}
+}
+
 // TestClientToDisplayNames_MimoCode：mimocode 的查询过滤名必须包含两个正式
 // 落库名（router backfill 等按显示名查 messages 的路径据此命中）。
 func TestClientToDisplayNames_MimoCode(t *testing.T) {
@@ -102,6 +136,19 @@ func TestClientToDisplayNames_MimoCode(t *testing.T) {
 	}
 	if len(names) != 2 || names[0] != ClientMiMoCode || names[1] != ClientMiMoDesktop {
 		t.Errorf("ClientToDisplayNames[mimocode] = %v, want [%q %q]", names, ClientMiMoCode, ClientMiMoDesktop)
+	}
+}
+
+// TestClientToDisplayNames_AntigravityMultiMapping：antigravity 的查询过滤名
+// 必须恰好包含三个正式落库名且顺序为 App、CLI、IDE（router backfill 等按
+// 显示名查 messages 的路径据此命中）。
+func TestClientToDisplayNames_AntigravityMultiMapping(t *testing.T) {
+	names, ok := ClientToDisplayNames["antigravity"]
+	if !ok {
+		t.Fatal("ClientToDisplayNames 缺少 antigravity 配置 key")
+	}
+	if len(names) != 3 || names[0] != ClientAntigravityApp || names[1] != ClientAntigravityCLI || names[2] != ClientAntigravityIDE {
+		t.Errorf("ClientToDisplayNames[antigravity] = %v, want [%q %q %q]", names, ClientAntigravityApp, ClientAntigravityCLI, ClientAntigravityIDE)
 	}
 }
 
@@ -182,9 +229,9 @@ func TestClientToDisplayNames_ClaudeMultiMapping(t *testing.T) {
 	}
 }
 
-// TestClientToDisplayNames_AllConfigKeys 验证 7 个配置 key 全部登记。
+// TestClientToDisplayNames_AllConfigKeys 验证 9 个配置 key 全部登记。
 func TestClientToDisplayNames_AllConfigKeys(t *testing.T) {
-	expected := []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode"}
+	expected := []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"}
 	for _, key := range expected {
 		if _, ok := ClientToDisplayNames[key]; !ok {
 			t.Errorf("ClientToDisplayNames 缺少配置 key %q", key)

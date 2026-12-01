@@ -317,6 +317,12 @@ func dshPeriodicConfigured(cfg *config.Config) bool {
 	return ok && clientCfg.Enabled
 }
 
+// antigravityPeriodicConfigured 判断 antigravity 是否启用了周期轮询采集。
+func antigravityPeriodicConfigured(cfg *config.Config) bool {
+	clientCfg, ok := cfg.ClientConfig("antigravity")
+	return ok && clientCfg.Enabled
+}
+
 // routerTargetConfigured 判定 client 是否启用、绑定了 router 且 router 配置
 // 有非空 db_path（SQLite 型 router poller 的装配条件）。
 func routerTargetConfigured(cfg *config.Config, clientCfg config.Client) bool {
@@ -351,6 +357,9 @@ func HasMonitorTargets(cfg *config.Config) bool {
 		return true
 	}
 	if dshPeriodicConfigured(cfg) {
+		return true
+	}
+	if antigravityPeriodicConfigured(cfg) {
 		return true
 	}
 	for _, clientCfg := range cfg.Clients {
@@ -443,6 +452,13 @@ func (a *Analyzer) setupFromConfig(cfg *config.Config, debounceDuration time.Dur
 	if dshPeriodicConfigured(cfg) {
 		dshReq := collector.CollectRequest{Source: collector.CollectSourceClient}
 		a.addPeriodicSubmitter("dsh", dshReq, interval)
+	}
+
+	// antigravity 周期全量提交器：与 DSH 同型的周期轮询客户端（无 JSONL/SQLite
+	// 监控源），每个 tick 无条件提交无日期、非 Incremental 的全量请求。
+	if antigravityPeriodicConfigured(cfg) {
+		agyReq := collector.CollectRequest{Source: collector.CollectSourceClient}
+		a.addPeriodicSubmitter("antigravity", agyReq, interval)
 	}
 
 	// client 源 SQLite poller 固定 Incremental 请求（OpenCode/ZCode/MiMoCode/Codex state DB）。

@@ -19,6 +19,8 @@ func TestDefaultConfigTemplate_ContainsAllSections(t *testing.T) {
 		"[clients.zcode]",
 		"[clients.autoclaw]",
 		"[clients.mimocode]",
+		"[clients.dsh]",
+		"[clients.antigravity]",
 		"[routers.cc_switch]",
 		"[daemon]",
 		"[log]",
@@ -83,13 +85,25 @@ func TestDefaultConfig_CanBeLoaded(t *testing.T) {
 	if cfg.Log.MaxDays != 7 {
 		t.Errorf("Log.MaxDays = %d, want 7", cfg.Log.MaxDays)
 	}
+
+	// antigravity 三个路径键可正常解析且默认值与模板一致。
+	agPaths := cfg.Clients["antigravity"].Paths
+	for key, want := range map[string]string{
+		"app_dir": "~/.gemini/antigravity",
+		"cli_dir": "~/.gemini/antigravity-cli",
+		"ide_dir": "~/.gemini/antigravity-ide",
+	} {
+		if got := agPaths[key]; got != want {
+			t.Errorf("antigravity paths.%s = %q, want %q", key, got, want)
+		}
+	}
 }
 
 // 默认模板所有客户端关闭、无默认 router、无默认 provider 映射：
 // 用户按需逐个开启，避免新装即全量采集与带出示例映射。
 func TestDefaultConfigTemplate_AllClientsDisabledByDefault(t *testing.T) {
 	template := DefaultConfigTemplate()
-	for _, name := range []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode"} {
+	for _, name := range []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"} {
 		section := "[" + "clients." + name + "]"
 		idx := strings.Index(template, section)
 		if idx < 0 {

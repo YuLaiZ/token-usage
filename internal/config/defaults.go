@@ -73,6 +73,15 @@ enabled = false
 [clients.dsh.paths]
 sessions_dir = "~/.dsh/sessions"
 
+# Antigravity 三端共用一个配置键，按数据目录归属 App/CLI/IDE 三个客户端。
+[clients.antigravity]
+enabled = false
+
+[clients.antigravity.paths]
+app_dir = "~/.gemini/antigravity"       # Antigravity App 数据目录
+cli_dir = "~/.gemini/antigravity-cli"   # Antigravity CLI 数据目录
+ide_dir = "~/.gemini/antigravity-ide"   # Antigravity IDE 数据目录
+
 # 路由中间件配置（支持多个）
 [routers.cc_switch]
 db_path = "~/.cc-switch/cc-switch.db"

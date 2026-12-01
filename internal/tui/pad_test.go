@@ -7,6 +7,7 @@ import (
 	"github.com/mattn/go-runewidth"
 
 	"github.com/YuLaiZ/token-usage/internal/config"
+	"github.com/YuLaiZ/token-usage/internal/runtimecfg"
 	"github.com/YuLaiZ/token-usage/internal/ui"
 )
 
@@ -104,6 +105,44 @@ func TestClientDetail_LabelsFitColumnWidth(t *testing.T) {
 	for _, f := range p.fields {
 		if w := runewidth.StringWidth(f.label); w > detailLabelColWidth {
 			t.Errorf("label %q 显示宽度 %d 超过列宽 %d", f.label, w, detailLabelColWidth)
+		}
+	}
+}
+
+// ---- 客户端列表页/详情页列宽守护（以 runtimecfg 注册表为真相源） ----
+
+// TestRegisteredClientNames_FitClientsColumnWidth 列表页名称列宽 12：
+// 每个已注册客户端名显示宽度不超过 12，且 pad(name, 12) 后显示宽度恰为 12
+// （超宽项会破坏 Router 列对齐，新增长名客户端时需同步调宽）。
+// internal/tui 非测试代码已 import internal/runtimecfg，依赖方向无环，
+// 直接以 RegisteredClients() 为真相源，不硬编码名单。
+func TestRegisteredClientNames_FitClientsColumnWidth(t *testing.T) {
+	for _, name := range runtimecfg.RegisteredClients() {
+		if w := runewidth.StringWidth(name); w > 12 {
+			t.Errorf("客户端名 %q 显示宽度 %d 超过列表页名称列宽 12", name, w)
+		}
+		if w := runewidth.StringWidth(pad(name, 12)); w != 12 {
+			t.Errorf("pad(%q, 12) 显示宽度 = %d, want 12", name, w)
+		}
+	}
+}
+
+// TestRegisteredClientPathLabels_FitDetailColumnWidth 详情页 paths.* 标签：
+// 对每个已注册客户端构造真实详情页，逐一校验字段标签显示宽度不超过
+// detailLabelColWidth（做法对齐 TestClientDetail_LabelsFitColumnWidth）。
+func TestRegisteredClientPathLabels_FitDetailColumnWidth(t *testing.T) {
+	for _, name := range runtimecfg.RegisteredClients() {
+		edit := &config.Config{Clients: map[string]config.Client{name: {Enabled: true}}}
+		display := &config.Config{Clients: map[string]config.Client{name: {}}}
+		a := newAppForTest(edit, display, nil)
+		p := newClientDetailPage(a, name)
+		if len(p.fields) == 0 {
+			t.Fatalf("client %q 详情页应至少含一个字段", name)
+		}
+		for _, f := range p.fields {
+			if w := runewidth.StringWidth(f.label); w > detailLabelColWidth {
+				t.Errorf("client %q label %q 显示宽度 %d 超过列宽 %d", name, f.label, w, detailLabelColWidth)
+			}
 		}
 	}
 }

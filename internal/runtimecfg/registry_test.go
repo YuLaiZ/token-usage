@@ -7,11 +7,11 @@ import (
 	"github.com/YuLaiZ/token-usage/internal/config"
 )
 
-// TestRegisteredClients_FixedContent registry 固定包含 8 个 client。
+// TestRegisteredClients_FixedContent registry 固定包含 9 个 client。
 // 顺序无关，只校验集合一致。
 func TestRegisteredClients_FixedContent(t *testing.T) {
 	got := RegisteredClients()
-	want := map[string]bool{"claude": true, "codex": true, "opencode": true, "workbuddy": true, "zcode": true, "autoclaw": true, "mimocode": true, "dsh": true}
+	want := map[string]bool{"claude": true, "codex": true, "opencode": true, "workbuddy": true, "zcode": true, "autoclaw": true, "mimocode": true, "dsh": true, "antigravity": true}
 	if len(got) != len(want) {
 		t.Fatalf("RegisteredClients 返回 %d 个，want %d 个 (%v)", len(got), len(want), got)
 	}
@@ -64,6 +64,7 @@ func TestRegisteredClientPathKeys_FixedContent(t *testing.T) {
 		{"workbuddy", []string{"db", "projects_dir"}},
 		{"zcode", []string{"db"}},
 		{"autoclaw", []string{"sessions_dir"}},
+		{"antigravity", []string{"app_dir", "cli_dir", "ide_dir"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.client, func(t *testing.T) {
@@ -79,6 +80,19 @@ func TestRegisteredRouterPathKeys_CCswitch(t *testing.T) {
 	got := RegisteredRouterPathKeys("cc_switch")
 	if !sameSet(got, []string{"db_path"}) {
 		t.Errorf("RegisteredRouterPathKeys(cc_switch) = %v, want [db_path]", got)
+	}
+}
+
+// TestClientSupportsRouter_AntigravityFalse antigravity 不支持 router 归因回填：
+// 不在 routerCapableClients 中，配置入口应拒绝为其绑定 router。
+func TestClientSupportsRouter_AntigravityFalse(t *testing.T) {
+	if ClientSupportsRouter("antigravity") {
+		t.Error("ClientSupportsRouter(antigravity) = true, want false")
+	}
+	for _, c := range RouterCapableClients() {
+		if c == "antigravity" {
+			t.Error("RouterCapableClients 不应包含 antigravity")
+		}
 	}
 }
 
@@ -152,13 +166,14 @@ func TestStandardProvider_FillsAllClientDefaults(t *testing.T) {
 	const goos = "linux"
 	cfg := &config.Config{
 		Clients: map[string]config.Client{
-			"claude":    {Enabled: true},
-			"codex":     {Enabled: true},
-			"opencode":  {Enabled: true},
-			"workbuddy": {Enabled: true},
-			"zcode":     {Enabled: true},
-			"autoclaw":  {Enabled: true},
-			"mimocode":  {Enabled: true},
+			"claude":      {Enabled: true},
+			"codex":       {Enabled: true},
+			"opencode":    {Enabled: true},
+			"workbuddy":   {Enabled: true},
+			"zcode":       {Enabled: true},
+			"autoclaw":    {Enabled: true},
+			"mimocode":    {Enabled: true},
+			"antigravity": {Enabled: true},
 		},
 	}
 	runProvider(t, cfg, home, goos)
@@ -175,6 +190,9 @@ func TestStandardProvider_FillsAllClientDefaults(t *testing.T) {
 		{"zcode", "db", "/.zcode/cli/db/db.sqlite"},
 		{"autoclaw", "sessions_dir", "/.openclaw-autoclaw/agents"},
 		{"mimocode", "db", "/.local/share/mimocode/mimocode.db"},
+		{"antigravity", "app_dir", "/.gemini/antigravity"},
+		{"antigravity", "cli_dir", "/.gemini/antigravity-cli"},
+		{"antigravity", "ide_dir", "/.gemini/antigravity-ide"},
 	}
 	for _, tt := range tests {
 		got := cfg.Clients[tt.client].Paths[tt.key]

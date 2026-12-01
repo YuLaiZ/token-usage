@@ -20,18 +20,19 @@ var registry = struct {
 	clientPaths map[string][]string
 	routerPaths map[string][]string
 }{
-	clients:   []string{"claude", "codex", "opencode", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh"},
+	clients:   []string{"claude", "codex", "opencode", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"},
 	routers:   []string{"cc_switch"},
 	logLevels: []string{"default", "info", "debug", "warn", "error"},
 	clientPaths: map[string][]string{
-		"claude":    {"projects_dir"},
-		"codex":     {"state_dir", "sessions_dir"},
-		"opencode":  {"db"},
-		"workbuddy": {"db", "projects_dir"},
-		"zcode":     {"db"},
-		"autoclaw":  {"sessions_dir"},
-		"mimocode":  {"db"},
-		"dsh":       {"sessions_dir"},
+		"claude":      {"projects_dir"},
+		"codex":       {"state_dir", "sessions_dir"},
+		"opencode":    {"db"},
+		"workbuddy":   {"db", "projects_dir"},
+		"zcode":       {"db"},
+		"autoclaw":    {"sessions_dir"},
+		"mimocode":    {"db"},
+		"dsh":         {"sessions_dir"},
+		"antigravity": {"app_dir", "cli_dir", "ide_dir"},
 	},
 	routerPaths: map[string][]string{
 		"cc_switch": {"db_path"},
@@ -202,6 +203,16 @@ func (standardDefaultPaths) ApplyDefaults(cfg *config.Config, home, goos string)
 			if c.Paths["sessions_dir"] == "" {
 				c.Paths["sessions_dir"] = defaultDSHSessionsDir(home)
 			}
+		case "antigravity":
+			if c.Paths["app_dir"] == "" {
+				c.Paths["app_dir"] = defaultAntigravityAppDir(home)
+			}
+			if c.Paths["cli_dir"] == "" {
+				c.Paths["cli_dir"] = defaultAntigravityCLIDir(home)
+			}
+			if c.Paths["ide_dir"] == "" {
+				c.Paths["ide_dir"] = defaultAntigravityIDEDir(home)
+			}
 		}
 		cfg.Clients[name] = c // map value 不可寻址，需回写
 	}
@@ -280,6 +291,20 @@ func defaultAutoClawSessionsDir(home string) string {
 
 func defaultDSHSessionsDir(home string) string {
 	return filepath.Join(home, ".dsh", "sessions")
+}
+
+// Antigravity 三端共用配置 key "antigravity"，按会话数据根目录分别落
+// App/CLI/IDE 三个默认目录。
+func defaultAntigravityAppDir(home string) string {
+	return filepath.Join(home, ".gemini", "antigravity")
+}
+
+func defaultAntigravityCLIDir(home string) string {
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+func defaultAntigravityIDEDir(home string) string {
+	return filepath.Join(home, ".gemini", "antigravity-ide")
 }
 
 // defaultMimoCodeDB 返回 Xiaomi MiMo Desktop / MiMo-Code CLI 共用的 SQLite 库路径。

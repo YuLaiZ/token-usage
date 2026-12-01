@@ -129,6 +129,17 @@ func IncrementRetryCountByDateSource(ctx context.Context, d *DB, date, source st
 	return result.RowsAffected()
 }
 
+// IncrementRetryCountBySource 记录一次覆盖整个来源的重试。
+func IncrementRetryCountBySource(ctx context.Context, d *DB, source string) (int64, error) {
+	result, err := d.ExecContext(ctx, `UPDATE collection_errors
+		SET retry_count = retry_count + 1, updated_at = datetime('now')
+		WHERE source = ? AND error_type = 'error' AND resolved = 0`, source)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 // ResolveErrorsByDateSource 结案指定日期与来源的普通采集失败。
 // 只作用于 error_type='error'：监控中断事件（monitor）由独立恢复确认路径
 // 按实例结案，不得被按日成功冒充已恢复。
@@ -136,6 +147,18 @@ func ResolveErrorsByDateSource(ctx context.Context, q dbtx, date, source string)
 	result, err := q.ExecContext(ctx, `UPDATE collection_errors
 		SET resolved = 1, updated_at = datetime('now')
 		WHERE date = ? AND source = ? AND error_type = 'error' AND resolved = 0`, date, source)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// ResolveErrorsByDateSourceAndPrefix 只结案指定日期内具有该前缀的普通采集失败。
+func ResolveErrorsByDateSourceAndPrefix(ctx context.Context, q dbtx, date, source, prefix string) (int64, error) {
+	result, err := q.ExecContext(ctx, `UPDATE collection_errors
+		SET resolved = 1, updated_at = datetime('now')
+		WHERE date = ? AND source = ? AND error_type = 'error' AND resolved = 0
+		  AND instr(message, ?) = 1`, date, source, prefix)
 	if err != nil {
 		return 0, err
 	}
@@ -398,15 +421,22 @@ const upsertMessageCols = `id, session_id, client, date, ts, model, provider,
 	cache_create_tokens, reasoning_tokens, total_tokens, duration_ms,
 	agent_parent_id`
 
+// Antigravity 同端 UPSERT 与跨端收敛共用最早有效时间的选择条件。
+const antigravityMessageEarlierTime = `excluded.ts > 0 AND (messages.ts <= 0 OR excluded.ts < messages.ts)`
+
+const upsertMessageEarlierTime = `CASE WHEN messages.client IN ('` + model.ClientAntigravityApp + `', '` +
+	model.ClientAntigravityCLI + `', '` + model.ClientAntigravityIDE + `') THEN ` + antigravityMessageEarlierTime +
+	` ELSE excluded.ts < messages.ts END`
+
 // upsertMessageConflictClause 是消息 UPSERT 的冲突子句（单行与多值分块两种
 // 形态共用，逐列语义见 UpsertMessages 注释）。
 const upsertMessageConflictClause = `
 ON CONFLICT(client, id) DO UPDATE SET
-	ts = CASE WHEN excluded.ts < messages.ts THEN excluded.ts ELSE messages.ts END,
-	date = CASE WHEN excluded.ts < messages.ts THEN excluded.date ELSE messages.date END,
-	session_id = CASE WHEN excluded.ts < messages.ts THEN excluded.session_id ELSE messages.session_id END,
-	directory = CASE WHEN excluded.ts < messages.ts THEN excluded.directory ELSE messages.directory END,
-	project = CASE WHEN excluded.ts < messages.ts THEN excluded.project ELSE messages.project END,
+	ts = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.ts ELSE messages.ts END,
+	date = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.date ELSE messages.date END,
+	session_id = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.session_id ELSE messages.session_id END,
+	directory = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.directory ELSE messages.directory END,
+	project = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.project ELSE messages.project END,
 	model = excluded.model,
 	provider = excluded.provider,
 	router_provider = CASE WHEN excluded.router_provider != '' THEN excluded.router_provider ELSE messages.router_provider END,

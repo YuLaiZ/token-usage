@@ -69,7 +69,7 @@ func newErrorsCmdWithDeps(load func() (*config.Config, error), open func(string)
 		},
 	}
 
-	cmd.Flags().String("source", "", ui.Bi("Filter by client (claude/opencode/codex/mimocode/workbuddy/zcode/autoclaw/dsh)", "指定数据源 (claude/opencode/codex/mimocode/workbuddy/zcode/autoclaw/dsh)"))
+	cmd.Flags().String("source", "", ui.Bi("Filter by client (claude/opencode/codex/mimocode/workbuddy/zcode/autoclaw/dsh/antigravity)", "指定数据源 (claude/opencode/codex/mimocode/workbuddy/zcode/autoclaw/dsh/antigravity)"))
 	cmd.Flags().Bool("unresolved", false, ui.Bi("Show unresolved errors only", "只看未解决的异常"))
 	cmd.Flags().String("format", "table", ui.Bi("output format: table or json", "输出格式：table 或 json"))
 
