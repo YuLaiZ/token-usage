@@ -2,8 +2,14 @@ package collector
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
+
+	"github.com/YuLaiZ/token-usage/internal/fsident"
+	"github.com/YuLaiZ/token-usage/internal/model"
 )
 
 func TestFilterDSHMessagesDoesNotMutateInput(t *testing.T) {
@@ -40,29 +46,71 @@ func TestFilterDSHObsoleteDoesNotMutateInput(t *testing.T) {
 }
 
 func TestDSHCacheHitAndInvalidate(t *testing.T) {
+	requireFileIdentity(t)
+	snapshotOfFile := fsident.SnapshotOfFile
+	var snapshotCalls int
+	// DSH 读前取一次快照，解析成功后再取一次。缓存命中只取读前快照。
+	fsident.SnapshotOfFile = func(path string) model.FileSnapshot {
+		snapshotCalls++
+		return snapshotOfFile(path)
+	}
+	t.Cleanup(func() { fsident.SnapshotOfFile = snapshotOfFile })
+
+	const sessionID, cwd = "session-cache", "/tmp/c"
 	home := newDSHHome(t)
-	first := dshHeaderJSONCwd(4, "session-cache", "/tmp/c") +
+	first := dshHeaderJSONCwd(4, sessionID, cwd) +
 		`{"type":"assistant/message","seq":1,"time":1700000000000,"data":{"turn":1,"step":1,"usage":` + dshUsage100 + `,"message":{"id":"m1","source":{"provider":"p","model":"m"}}}}` + "\n"
-	writeDSHSession(t, home, "session-cache", "/tmp/c", first, dshFixtureOpts{})
+	writeDSHSession(t, home, sessionID, cwd, first, dshFixtureOpts{})
 
 	collector := newDSHTestCollector(t, home)
-	r1, err := collector.Collect(context.Background(), CollectRequest{}, nil)
-	if err != nil || len(r1.Messages) != 1 {
-		t.Fatalf("first collect: messages=%d err=%v", len(r1.Messages), err)
+	collect := func(phase string) CollectResult {
+		t.Helper()
+		snapshotCalls = 0
+		result, err := collector.Collect(context.Background(), CollectRequest{}, nil)
+		if err != nil || result.PartialErr != nil {
+			t.Fatalf("%s: err=%v partialErr=%v", phase, err, result.PartialErr)
+		}
+		return result
 	}
 
-	second := first +
-		`{"type":"assistant/message","seq":2,"time":1700000001000,"data":{"turn":1,"step":2,"usage":` + dshUsage250 + `,"message":{"id":"m2","source":{"provider":"p","model":"m"}}}}` + "\n"
-	writeDSHSession(t, home, "session-cache", "/tmp/c", second, dshFixtureOpts{})
-
-	r2, err := collector.Collect(context.Background(), CollectRequest{}, nil)
-	if err != nil || len(r2.Messages) != 2 {
-		t.Fatalf("after append: messages=%d err=%v", len(r2.Messages), err)
+	r1 := collect("first collect")
+	if len(r1.Messages) != 1 || snapshotCalls != 2 {
+		t.Fatalf("first collect: messages=%d snapshots=%d, want 1 message and 2 snapshots", len(r1.Messages), snapshotCalls)
 	}
 
-	r3, err := collector.Collect(context.Background(), CollectRequest{}, nil)
-	if err != nil || len(r3.Messages) != 2 {
-		t.Fatalf("cache hit: messages=%d err=%v", len(r3.Messages), err)
+	beforeAppend := collect("unchanged before append")
+	if snapshotCalls != 1 || !slices.Equal(beforeAppend.Messages, r1.Messages) {
+		t.Fatalf("before append: snapshots=%d messages=%+v, want a cache hit with %+v", snapshotCalls, beforeAppend.Messages, r1.Messages)
+	}
+
+	path := filepath.Join(home, "sessions", dshProjectKey(cwd), sessionID, "session.v4.jsonl")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := `{"type":"assistant/message","seq":2,"time":1700000001000,"data":{"turn":1,"step":2,"usage":` + dshUsage250 + `,"message":{"id":"m2","source":{"provider":"p","model":"m"}}}}` + "\n"
+	_, writeErr := file.WriteString(added)
+	if closeErr := file.Close(); writeErr != nil || closeErr != nil {
+		t.Fatalf("append session log: write=%v close=%v", writeErr, closeErr)
+	}
+
+	r2 := collect("after append")
+	if len(r2.Messages) != 2 || r2.Messages[1].TS != 1700000001000 || r2.Messages[1].TotalTokens != 250 {
+		t.Fatalf("after append: messages=%+v, want two messages including the appended 250-token message", r2.Messages)
+	}
+	if snapshotCalls != 2 {
+		t.Fatalf("after append: snapshots=%d, want 2 for a reread", snapshotCalls)
+	}
+
+	r3 := collect("unchanged file")
+	if snapshotCalls != 1 {
+		t.Fatalf("unchanged file: snapshots=%d, want 1 for a cache hit", snapshotCalls)
+	}
+	if !slices.Equal(r3.Messages, r2.Messages) {
+		t.Fatalf("cache hit: messages=%+v, want %+v", r3.Messages, r2.Messages)
+	}
+	if len(r2.FileStatuses) != 1 || !slices.Equal(r3.FileStatuses, r2.FileStatuses) {
+		t.Fatalf("cache hit: file statuses=%+v, want the status from the preceding scan (%+v)", r3.FileStatuses, r2.FileStatuses)
 	}
 }
 
