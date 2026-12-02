@@ -38,11 +38,14 @@ type LogDraft struct {
 
 // ClientDraft 是一个采集客户端的编辑模型:启用开关、路由中间件名与
 // 数据来源路径(paths 的键由客户端注册表定义)。
+// EffectivePaths 是运行时解析后的有效路径(含未显式配置键的默认路径与派生路径),
+// 仅在 GET 与 PUT 成功响应中只读下发(omitempty),PUT 写入时忽略,绝不参与落盘。
 type ClientDraft struct {
-	Name    string            `json:"name"`
-	Enabled bool              `json:"enabled"`
-	Router  string            `json:"router"`
-	Paths   map[string]string `json:"paths"`
+	Name           string            `json:"name"`
+	Enabled        bool              `json:"enabled"`
+	Router         string            `json:"router"`
+	Paths          map[string]string `json:"paths"`
+	EffectivePaths map[string]string `json:"effective_paths,omitempty"`
 }
 
 // RouterDraft 是一个路由中间件的编辑模型。

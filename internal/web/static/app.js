@@ -1895,7 +1895,7 @@ function normalizeDraft(d){
       dashboard_interval:num(d.refresh&&d.refresh.dashboard_interval,0),
       watch_interval:num(d.refresh&&d.refresh.watch_interval,0)
     },
-    clients:(d.clients||[]).map(function(c){ return { name:str(c.name), enabled:!!c.enabled, router:str(c.router), paths:clone(c.paths)||{} }; }),
+    clients:(d.clients||[]).map(function(c){ return { name:str(c.name), enabled:!!c.enabled, router:str(c.router), paths:clone(c.paths)||{}, effective_paths:clone(c.effective_paths)||{} }; }),
     routers:(d.routers||[]).map(function(r){ return { name:str(r.name), db_path:str(r.db_path) }; }),
     provider_aliases:(d.provider_aliases||[]).map(function(a){ return { key:str(a.key), value:str(a.value) }; }),
     query:{
@@ -2130,12 +2130,24 @@ function refreshSeconds(kind){
 
 /* 客户端表：四列（客户端/启用/数据来源/路由中间件） */
 function clientPathCell(c){
-  var keys = Object.keys(c.paths||{});
+  var explicit = c.paths || {};
+  var effective = c.effective_paths || {};
+  var merged = {};
+  Object.keys(explicit).forEach(function(k){
+    var v = explicit[k]==null ? '' : String(explicit[k]);
+    if(v !== '') merged[k] = v;
+  });
+  Object.keys(effective).forEach(function(k){
+    var v = effective[k]==null ? '' : String(effective[k]);
+    if(v !== '') merged[k] = v;
+  });
+  var keys = Object.keys(merged).sort();
   if(!keys.length) return { html:'<span class="ct-na">—</span>', title:'' };
-  var full = keys.map(function(k){ return k+' = '+c.paths[k]; }).join(' / ');
-  var lines = keys.map(function(k){ return esc(String(c.paths[k])); });
-  var html = lines.slice(0,2).join('<br>') + (lines.length>2 ? '<br>…' : '');
-  return { html:'<span class="ct-path-value">'+html+'</span>', title:full };
+  var full = keys.map(function(k){ return k+' = '+merged[k]; }).join(' / ');
+  var lines = keys.map(function(k){
+    return '<span class="ct-path-text">'+esc(merged[k])+'</span>';
+  });
+  return { html:'<span class="ct-path-value">'+lines.join('')+'</span>', title:full };
 }
 function renderClients(){
   el('client-table').innerHTML =

@@ -119,6 +119,7 @@ type appJSReport struct {
 	GroupsHTML        string `json:"groupsHtml"`
 	CviewsHTML        string `json:"cviewsHtml"`
 	ChartHTML         string `json:"chartHtml"`
+	ClientTableHTML   string `json:"clientTableHtml"`
 	SessionsSub       string `json:"sessionsSub"`
 	SessionsBodyHTML  string `json:"sessionsBodyHtml"`
 	Locale            struct {
@@ -827,6 +828,72 @@ func TestAppJSBehaviorScenarios(t *testing.T) {
 	oldConfigNoRefreshRoutes["GET /api/config"] = routeSpec{Status: 200, Body: configGetBodyWithRefresh(30, 0, 0)}
 	oldConfigNoRefreshRoutes["PUT /api/config"] = routeSpec{Status: 200, Body: saveOKBodyWithRefresh("newrev", 30, 0, 0, true)}
 
+	clientPathsConfigBody := func(antigravityExplicitIDE bool) map[string]any {
+		body := configGetBody(30)
+		cfg := body["config"].(map[string]any)
+		agPaths := map[string]any{}
+		if antigravityExplicitIDE {
+			agPaths["ide_dir"] = "~/custom-agy-ide"
+		}
+		cfg["clients"] = []any{
+			map[string]any{
+				"name": "claude", "enabled": true, "router": "",
+				"paths":           map[string]any{"projects_dir": "~/.claude/projects"},
+				"effective_paths": map[string]any{"projects_dir": "~/.claude/projects"},
+			},
+			map[string]any{
+				"name": "codex", "enabled": true, "router": "",
+				"paths": map[string]any{"state_dir": "~/my-codex"},
+				"effective_paths": map[string]any{
+					"state_dir":    "~/my-codex",
+					"sessions_dir": "~/my-codex/sessions",
+				},
+			},
+			map[string]any{
+				"name": "mimocode", "enabled": false, "router": "",
+				"paths":           map[string]any{},
+				"effective_paths": map[string]any{"db": "~/.local/share/mimocode/mimocode.db"},
+			},
+			map[string]any{
+				"name": "antigravity", "enabled": false, "router": "",
+				"paths": agPaths,
+				"effective_paths": map[string]any{
+					"app_dir": "~/.gemini/antigravity",
+					"cli_dir": "~/.gemini/antigravity-cli",
+					"ide_dir": "~/.gemini/antigravity-ide",
+				},
+			},
+			map[string]any{
+				"name": "gemini", "enabled": false, "router": "",
+				"paths":           map[string]any{},
+				"effective_paths": map[string]any{"data_dir": "~/.gemini/tmp"},
+			},
+		}
+		return body
+	}
+	clientDefaultPathsRoutes := baseRoutes()
+	clientDefaultPathsRoutes["GET /api/config"] = routeSpec{Status: 200, Body: clientPathsConfigBody(false)}
+	clientDefaultPathsRoutes["PUT /api/config"] = routeSpec{Status: 200, Body: map[string]any{
+		"revision": "newrev",
+		"changed":  true,
+		"config":   clientPathsConfigBody(false)["config"],
+	}}
+	clientMixedAgyRoutes := baseRoutes()
+	mixedAgyBody := clientPathsConfigBody(true)
+	mixedAgyCfg := mixedAgyBody["config"].(map[string]any)
+	mixedAgyCfg["clients"] = append(mixedAgyCfg["clients"].([]any),
+		map[string]any{
+			"name": "dsh", "enabled": false, "router": "",
+			"paths":           map[string]any{"sessions_dir": ""},
+			"effective_paths": map[string]any{"sessions_dir": "~/.dsh/sessions"},
+		},
+		map[string]any{
+			"name": "zcode", "enabled": false, "router": "",
+			"paths": map[string]any{},
+		},
+	)
+	clientMixedAgyRoutes["GET /api/config"] = routeSpec{Status: 200, Body: mixedAgyBody}
+
 	scenarios := []scenarioDef{
 		{
 			Name: "reload restores saved custom range",
@@ -1504,6 +1571,33 @@ func TestAppJSBehaviorScenarios(t *testing.T) {
 				return map[string]any{"routes": routes}
 			}(),
 			Steps: []stepSpec{{Op: "seg", ID: "range-seg", Value: "8"}, {Op: "resolve"}},
+		},
+		scenarioDef{
+			Name:  "client default and mixed paths render distinctly",
+			Opts:  map[string]any{"routes": clientDefaultPathsRoutes},
+			Steps: []stepSpec{{Op: "nav", Page: "config"}},
+		},
+		scenarioDef{
+			Name:  "client mixed antigravity puts explicit path first",
+			Opts:  map[string]any{"routes": clientMixedAgyRoutes},
+			Steps: []stepSpec{{Op: "nav", Page: "config"}},
+		},
+		scenarioDef{
+			Name: "client default path badges follow locale switch",
+			Opts: map[string]any{"routes": clientDefaultPathsRoutes},
+			Steps: []stepSpec{
+				{Op: "nav", Page: "config"},
+				{Op: "locale", Value: "en"},
+			},
+		},
+		scenarioDef{
+			Name: "toggling default-path client keeps paths empty on put",
+			Opts: map[string]any{"routes": clientDefaultPathsRoutes},
+			Steps: []stepSpec{
+				{Op: "nav", Page: "config"},
+				{Op: "toggleClient", Value: "mimocode"},
+				{Op: "click", ID: "cfg-save"},
+			},
 		},
 	)
 
@@ -3014,6 +3108,93 @@ func TestAppJSBehaviorScenarios(t *testing.T) {
 				/* 区分度:过期（seq 不匹配）的中断响应不得覆盖较新的健康状态。 */
 				if !r.CollectionNotice.Hidden {
 					t.Errorf("过期响应不得覆盖最新状态: %+v", r.CollectionNotice)
+				}
+
+			case "client default and mixed paths render distinctly":
+				/* 区分度:未显式配置路径的 mimocode/antigravity/gemini 统一展示解析后的实际
+				   采集地址(不再退化为 —),不加额外「默认」徽标;antigravity 3 条路径展示前 2 条
+				   + … 并在 title 保留全部 3 条。 */
+				html := r.ClientTableHTML
+				if strings.Contains(html, ">—<") {
+					t.Errorf("有 effective_paths 时不应再渲染 —:\n%s", html)
+				}
+				if strings.Contains(html, "ct-path-badge") || strings.Contains(html, "ct-path-more") {
+					t.Errorf("不应渲染额外默认徽标或缩略省略号:\n%s", html)
+				}
+				for _, want := range []string{
+					`<span class="ct-path-text">~/.claude/projects</span>`,
+					`<span class="ct-path-text">~/my-codex</span>`,
+					`<span class="ct-path-text">~/my-codex/sessions</span>`,
+					`<span class="ct-path-text">~/.local/share/mimocode/mimocode.db</span>`,
+					`<span class="ct-path-text">~/.gemini/antigravity</span>`,
+					`<span class="ct-path-text">~/.gemini/antigravity-cli</span>`,
+					`<span class="ct-path-text">~/.gemini/antigravity-ide</span>`,
+					`<span class="ct-path-text">~/.gemini/tmp</span>`,
+					`ide_dir = ~/.gemini/antigravity-ide`,
+				} {
+					if !strings.Contains(html, want) {
+						t.Errorf("client-table 缺少预期片段 %q:\n%s", want, html)
+					}
+				}
+
+			case "client mixed antigravity puts explicit path first":
+				/* 区分度:空串显式键回退展示 effective_paths;无 effective_paths 且空 paths
+				   兜底展示 —。 */
+				html := r.ClientTableHTML
+				wantEmptyFallback := `<span class="ct-path-text">~/.dsh/sessions</span>`
+				if !strings.Contains(html, wantEmptyFallback) {
+					t.Errorf("paths 值为空串时应回退展示 %q:\n%s", wantEmptyFallback, html)
+				}
+				if !strings.Contains(html, `<span class="ct-na">—</span>`) {
+					t.Errorf("无 effective_paths 且 paths 为空时应兜底展示 —:\n%s", html)
+				}
+
+			case "client default path badges follow locale switch":
+				/* 区分度:切换英文后路径展示保持原样、不产生脏状态与 PUT。 */
+				html := r.ClientTableHTML
+				if !strings.Contains(html, `db = ~/.local/share/mimocode/mimocode.db`) {
+					t.Errorf("英文模式下路径 title 缺失:\n%s", html)
+				}
+				if r.CfgActionsDirty != "false" || countFetch(r, "PUT", "/api/config") != 0 {
+					t.Errorf("切语言不应产生脏状态或 PUT: dirty=%q puts=%d", r.CfgActionsDirty, countFetch(r, "PUT", "/api/config"))
+				}
+
+			case "toggling default-path client keeps paths empty on put":
+				/* 区分度:勾选启用未显式配置路径的 mimocode 后保存,PUT 请求体不得回传
+				   effective_paths,且 mimocode/antigravity/gemini 的 paths 必须保持 {}。 */
+				puts := putCalls(r)
+				if len(puts) != 1 || puts[0].Body == nil {
+					t.Fatalf("config PUTs = %d, want 1", len(puts))
+				}
+				var body struct {
+					Config struct {
+						Clients []map[string]json.RawMessage `json:"clients"`
+					} `json:"config"`
+				}
+				if err := json.Unmarshal([]byte(*puts[0].Body), &body); err != nil {
+					t.Fatalf("decode PUT body: %v", err)
+				}
+				var mimoEnabled bool
+				for _, c := range body.Config.Clients {
+					if _, leaked := c["effective_paths"]; leaked {
+						t.Errorf("PUT clients 不得包含只读字段 effective_paths: %v", c)
+					}
+					var name string
+					_ = json.Unmarshal(c["name"], &name)
+					var paths map[string]string
+					_ = json.Unmarshal(c["paths"], &paths)
+					if name == "mimocode" {
+						_ = json.Unmarshal(c["enabled"], &mimoEnabled)
+						if len(paths) != 0 {
+							t.Errorf("mimocode PUT paths 应为空 {}, 实际 %v", paths)
+						}
+					}
+					if (name == "antigravity" || name == "gemini") && len(paths) != 0 {
+						t.Errorf("%s PUT paths 应为空 {}, 实际 %v", name, paths)
+					}
+				}
+				if !mimoEnabled {
+					t.Errorf("PUT 请求应反映 mimocode.enabled=true")
 				}
 			}
 		})

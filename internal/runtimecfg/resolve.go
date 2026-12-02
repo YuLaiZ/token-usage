@@ -43,17 +43,8 @@ type ResolveEnv struct {
 // 校验属于这一唯一解析边界的一部分，避免直接调用者绕过 registry/数值校验，
 // 把非法配置带入 daemon、collector 或 service。
 func ResolveEffectiveConfig(user *config.Config, env ResolveEnv) (*config.Config, error) {
-	if env.DefaultPaths == nil {
-		return nil, fmt.Errorf("%s", ui.Bi("ResolveEnv.DefaultPaths must not be nil (resolving effective config requires a default path provider)", "ResolveEnv.DefaultPaths 不能为 nil（解析有效配置需要默认路径 provider）"))
-	}
-	if env.Home == "" || !filepath.IsAbs(env.Home) {
-		return nil, fmt.Errorf("%s", ui.Bi(
-			fmt.Sprintf("ResolveEnv.Home must be a non-empty absolute path, got %q", env.Home),
-			fmt.Sprintf("ResolveEnv.Home 必须是非空绝对路径，当前 %q", env.Home),
-		))
-	}
-	if env.GOOS == "" {
-		return nil, fmt.Errorf("%s", ui.Bi("ResolveEnv.GOOS must not be empty", "ResolveEnv.GOOS 不能为空"))
+	if err := validateResolveEnv(env); err != nil {
+		return nil, err
 	}
 	if err := ValidateUserConfig(user); err != nil {
 		return nil, err
@@ -73,6 +64,75 @@ func ResolveEffectiveConfig(user *config.Config, env ResolveEnv) (*config.Config
 		return nil, fmt.Errorf("%s: %w", ui.Bi("failed to apply default paths", "应用默认路径失败"), err)
 	}
 	return eff, nil
+}
+
+func validateResolveEnv(env ResolveEnv) error {
+	if env.DefaultPaths == nil {
+		return fmt.Errorf("%s", ui.Bi("ResolveEnv.DefaultPaths must not be nil (resolving effective config requires a default path provider)", "ResolveEnv.DefaultPaths 不能为 nil（解析有效配置需要默认路径 provider）"))
+	}
+	if env.Home == "" || !filepath.IsAbs(env.Home) {
+		return fmt.Errorf("%s", ui.Bi(
+			fmt.Sprintf("ResolveEnv.Home must be a non-empty absolute path, got %q", env.Home),
+			fmt.Sprintf("ResolveEnv.Home 必须是非空绝对路径，当前 %q", env.Home),
+		))
+	}
+	if env.GOOS == "" {
+		return fmt.Errorf("%s", ui.Bi("ResolveEnv.GOOS must not be empty", "ResolveEnv.GOOS 不能为空"))
+	}
+	return nil
+}
+
+// ResolveEffectiveClientPaths 为全部已注册客户端解析运行时有效路径，供配置界面
+// 只读展示默认/派生路径使用，不修改入参 user。
+//
+// 与 ResolveEffectiveConfig 不同：
+//   - 即使 user 为 nil 或缺少某些客户端段，也会为全部 RegisteredClients 填充有效路径；
+//   - 入口前置过滤仅保留已注册客户端的合法非空 path key（展开 ~ 后交给 DefaultPaths），
+//     不执行整份 ValidateUserConfig，避免磁盘存在无关字段错误（如非法 log.level、
+//     负数 poll_interval 或历史未知 path key）时阻断正常客户端默认路径的展示。
+func ResolveEffectiveClientPaths(user *config.Config, env ResolveEnv) (map[string]map[string]string, error) {
+	if err := validateResolveEnv(env); err != nil {
+		return nil, err
+	}
+	clients := RegisteredClients()
+	tmp := &config.Config{
+		Clients: make(map[string]config.Client, len(clients)),
+		Routers: map[string]config.RouterConfig{},
+	}
+	for _, name := range clients {
+		var paths map[string]string
+		if user != nil {
+			if cl, ok := user.Clients[name]; ok && len(cl.Paths) > 0 {
+				for k, v := range cl.Paths {
+					if !isValidClientPathKey(name, k) || v == "" {
+						continue
+					}
+					if paths == nil {
+						paths = make(map[string]string, len(cl.Paths))
+					}
+					paths[k] = expandTilde(v, env.Home)
+				}
+			}
+		}
+		tmp.Clients[name] = config.Client{Paths: paths}
+	}
+	if err := env.DefaultPaths.ApplyDefaults(tmp, env.Home, env.GOOS); err != nil {
+		return nil, fmt.Errorf("%s: %w", ui.Bi("failed to apply default paths", "应用默认路径失败"), err)
+	}
+	out := make(map[string]map[string]string, len(clients))
+	for _, name := range clients {
+		validKeys := RegisteredClientPathKeys(name)
+		resolved := make(map[string]string, len(validKeys))
+		if cl, ok := tmp.Clients[name]; ok {
+			for _, k := range validKeys {
+				if v := cl.Paths[k]; v != "" {
+					resolved[k] = v
+				}
+			}
+		}
+		out[name] = resolved
+	}
+	return out, nil
 }
 
 // LoadEffectiveConfig 一步加载有效配置：固定执行

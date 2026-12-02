@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ import (
 // configAppStore 是 ConfigStore 的 configapp 绑定实现。
 type configAppStore struct {
 	home string
+	env  runtimecfg.ResolveEnv
 	app  *configapp.Application
 }
 
@@ -53,7 +55,7 @@ func newConfigAppStore(home string, env runtimecfg.ResolveEnv, mgr *control.Mana
 	if err != nil {
 		return nil, err
 	}
-	return &configAppStore{home: home, app: app}, nil
+	return &configAppStore{home: home, env: env, app: app}, nil
 }
 
 // Current 读取磁盘配置快照并转换为编辑模型。文件不存在返回 sentinel
@@ -65,7 +67,10 @@ func (s *configAppStore) Current(ctx context.Context) (ConfigView, error) {
 	if err != nil {
 		return ConfigView{}, err
 	}
-	draft := draftFromConfig(snap)
+	draft, err := draftFromConfigWithEnv(snap, s.env)
+	if err != nil {
+		return ConfigView{}, err
+	}
 	return ConfigView{
 		Revision: hex.EncodeToString(configapp.SnapshotRevision(snap)),
 		Config:   draft,
@@ -77,7 +82,10 @@ func (s *configAppStore) Current(ctx context.Context) (ConfigView, error) {
 // 以此形成待保存草稿——默认值定义只存在于后端,不在前端复制第二套。
 // 刷新间隔按产品合同显式落为 30 秒草稿(保存后才生效)。
 func (s *configAppStore) CurrentDefaults(ctx context.Context) (ConfigDraft, error) {
-	draft := draftFromConfig(runtimecfg.UserSnapshot{})
+	draft, err := draftFromConfigWithEnv(runtimecfg.UserSnapshot{}, s.env)
+	if err != nil {
+		return ConfigDraft{}, err
+	}
 	draft.Refresh = RefreshDraft{
 		DashboardInterval: config.DefaultRefreshInterval,
 		WatchInterval:     config.DefaultRefreshInterval,
@@ -202,6 +210,45 @@ func draftFromConfig(snap runtimecfg.UserSnapshot) ConfigDraft {
 	return d
 }
 
+// draftFromConfigWithEnv 在纯用户层草稿基础上补充只读展示字段 EffectivePaths
+// (来自 runtimecfg 单一解析边界,落在 home 目录内的路径折叠回 ~/ 便于统一展示),
+// 不改动用户层 Paths 语义。
+func draftFromConfigWithEnv(snap runtimecfg.UserSnapshot, env runtimecfg.ResolveEnv) (ConfigDraft, error) {
+	d := draftFromConfig(snap)
+	effPaths, err := runtimecfg.ResolveEffectiveClientPaths(snap.Config, env)
+	if err != nil {
+		return ConfigDraft{}, err
+	}
+	for i := range d.Clients {
+		if paths := effPaths[d.Clients[i].Name]; len(paths) > 0 {
+			formatted := make(map[string]string, len(paths))
+			for k, v := range paths {
+				formatted[k] = contractHomePath(v, env.Home)
+			}
+			d.Clients[i].EffectivePaths = formatted
+		}
+	}
+	return d, nil
+}
+
+// contractHomePath 将位于 home 目录内的绝对路径折叠为 ~/ 前缀(统一使用 / 分隔),
+// 与配置模板写法保持一致;位于 home 之外的路径(如自定义 GEMINI_CLI_HOME)原样返回。
+func contractHomePath(path, home string) string {
+	if path == "" || home == "" {
+		return path
+	}
+	cleanPath := filepath.Clean(path)
+	cleanHome := filepath.Clean(home)
+	if cleanPath == cleanHome {
+		return "~"
+	}
+	rel, err := filepath.Rel(cleanHome, cleanPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return "~/" + filepath.ToSlash(rel)
+}
+
 // sortedAliasKeys 返回别名字典序键列表(map 遍历无序,输出需稳定)。
 func sortedAliasKeys(m map[string]string) []string {
 	keys := make([]string, 0, len(m))
@@ -319,6 +366,7 @@ func draftToConfig(base *config.Config, d ConfigDraft) (*config.Config, error) {
 		}
 		// 空路径表保持 nil:与 TOML 读回的零值形态一致,否则 effective
 		// 比较会把「无路径配置」误判为变化,原样保存永远 changed=true。
+		// EffectivePaths 是只读展示字段,此处刻意忽略,绝不固化写盘。
 		var paths map[string]string
 		if len(c.Paths) > 0 {
 			paths = make(map[string]string, len(c.Paths))

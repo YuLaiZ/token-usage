@@ -536,3 +536,134 @@ func TestResolveEffectiveConfig_RawQueryDeepCopyPropagation(t *testing.T) {
 		t.Error("effective 侧写入泄漏到用户层")
 	}
 }
+
+// ---- ResolveEffectiveClientPaths ----
+
+// recordingPathProvider 记录传入 ApplyDefaults 的 client paths 快照，验证入口过滤生效。
+type recordingPathProvider struct {
+	inner     DefaultPathProvider
+	seenPaths map[string]map[string]string
+}
+
+func (r *recordingPathProvider) ApplyDefaults(cfg *config.Config, home, goos string) error {
+	r.seenPaths = make(map[string]map[string]string, len(cfg.Clients))
+	for name, c := range cfg.Clients {
+		cp := make(map[string]string, len(c.Paths))
+		for k, v := range c.Paths {
+			cp[k] = v
+		}
+		r.seenPaths[name] = cp
+	}
+	return r.inner.ApplyDefaults(cfg, home, goos)
+}
+
+func TestResolveEffectiveClientPaths_AllDefaultsOnNilOrEmptyConfig(t *testing.T) {
+	t.Setenv("GEMINI_CLI_HOME", "")
+	home := t.TempDir()
+	env := ResolveEnv{Home: home, GOOS: "darwin", DefaultPaths: newStandardProvider()}
+
+	for _, tc := range []struct {
+		name string
+		user *config.Config
+	}{
+		{"nil config", nil},
+		{"empty config", &config.Config{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveEffectiveClientPaths(tc.user, env)
+			if err != nil {
+				t.Fatalf("ResolveEffectiveClientPaths: %v", err)
+			}
+			want := map[string]map[string]string{
+				"claude":      {"projects_dir": filepath.Join(home, ".claude", "projects")},
+				"codex":       {"state_dir": filepath.Join(home, ".codex"), "sessions_dir": filepath.Join(home, ".codex", "sessions")},
+				"opencode":    {"db": filepath.Join(home, ".local", "share", "opencode", "opencode.db")},
+				"workbuddy":   {"db": filepath.Join(home, ".workbuddy", "workbuddy.db"), "projects_dir": filepath.Join(home, ".workbuddy", "projects")},
+				"zcode":       {"db": filepath.Join(home, ".zcode", "cli", "db", "db.sqlite")},
+				"autoclaw":    {"sessions_dir": filepath.Join(home, ".openclaw-autoclaw", "agents")},
+				"mimocode":    {"db": filepath.Join(home, ".local", "share", "mimocode", "mimocode.db")},
+				"dsh":         {"sessions_dir": filepath.Join(home, ".dsh", "sessions")},
+				"antigravity": {"app_dir": filepath.Join(home, ".gemini", "antigravity"), "cli_dir": filepath.Join(home, ".gemini", "antigravity-cli"), "ide_dir": filepath.Join(home, ".gemini", "antigravity-ide")},
+				"gemini":      {"data_dir": filepath.Join(home, ".gemini", "tmp")},
+			}
+			if len(got) != len(want) {
+				t.Fatalf("客户端数量 = %d, want %d (%v)", len(got), len(want), got)
+			}
+			for client, wantPaths := range want {
+				gotPaths := got[client]
+				if len(gotPaths) != len(wantPaths) {
+					t.Errorf("%s paths = %v, want %v", client, gotPaths, wantPaths)
+					continue
+				}
+				for k, wv := range wantPaths {
+					if gotPaths[k] != wv {
+						t.Errorf("%s.%s = %q, want %q", client, k, gotPaths[k], wv)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResolveEffectiveClientPaths_CodexDerivedAndGeminiEnv(t *testing.T) {
+	home := t.TempDir()
+	geminiHome := filepath.Join(t.TempDir(), "custom-gemini-home")
+	t.Setenv("GEMINI_CLI_HOME", geminiHome)
+
+	user := &config.Config{
+		Clients: map[string]config.Client{
+			"codex": {Enabled: true, Paths: map[string]string{"state_dir": "~/my-codex"}},
+		},
+	}
+	env := ResolveEnv{Home: home, GOOS: "darwin", DefaultPaths: newStandardProvider()}
+
+	got, err := ResolveEffectiveClientPaths(user, env)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveClientPaths: %v", err)
+	}
+	if user.Clients["codex"].Paths["state_dir"] != "~/my-codex" {
+		t.Errorf("不得修改入参 user: %+v", user.Clients["codex"].Paths)
+	}
+	wantState := filepath.Join(home, "my-codex")
+	wantSess := filepath.Join(wantState, "sessions")
+	if got["codex"]["state_dir"] != wantState || got["codex"]["sessions_dir"] != wantSess {
+		t.Errorf("codex effective paths = %v, want state_dir=%q sessions_dir=%q", got["codex"], wantState, wantSess)
+	}
+	wantGemini := filepath.Join(geminiHome, ".gemini", "tmp")
+	if got["gemini"]["data_dir"] != wantGemini {
+		t.Errorf("gemini data_dir = %q, want %q", got["gemini"]["data_dir"], wantGemini)
+	}
+}
+
+func TestResolveEffectiveClientPaths_IsolatesUnrelatedInvalidFieldsAndUnknownKeys(t *testing.T) {
+	t.Setenv("GEMINI_CLI_HOME", "")
+	home := t.TempDir()
+	rec := &recordingPathProvider{inner: newStandardProvider()}
+	env := ResolveEnv{Home: home, GOOS: "linux", DefaultPaths: rec}
+
+	user := &config.Config{
+		Daemon: config.DaemonConfig{PollInterval: -10},
+		Log:    config.LogConfig{Level: "bogus"},
+		Clients: map[string]config.Client{
+			"ghost":    {Enabled: true},
+			"mimocode": {Enabled: true, Paths: map[string]string{"db": "", "legacy_key": "/old"}},
+		},
+	}
+	got, err := ResolveEffectiveClientPaths(user, env)
+	if err != nil {
+		t.Fatalf("无关非法字段不应阻塞有效路径解析: %v", err)
+	}
+	if _, leaked := rec.seenPaths["mimocode"]["legacy_key"]; leaked {
+		t.Errorf("未知 path key 不应流入 DefaultPathProvider: %v", rec.seenPaths["mimocode"])
+	}
+	if _, leakedEmpty := rec.seenPaths["mimocode"]["db"]; leakedEmpty {
+		t.Errorf("空串 path 不应流入 DefaultPathProvider: %v", rec.seenPaths["mimocode"])
+	}
+	wantMimo := filepath.Join(home, ".local", "share", "mimocode", "mimocode.db")
+	if got["mimocode"]["db"] != wantMimo {
+		t.Errorf("mimocode.db = %q, want %q", got["mimocode"]["db"], wantMimo)
+	}
+	if _, leaked := got["mimocode"]["legacy_key"]; leaked {
+		t.Errorf("输出不应包含未知 path key: %v", got["mimocode"])
+	}
+}

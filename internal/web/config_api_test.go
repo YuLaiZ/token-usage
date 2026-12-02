@@ -843,3 +843,136 @@ func TestConfigDraftGeminiCLI(t *testing.T) {
 	}
 	t.Fatal("旧配置的网页编辑模型缺少 Gemini CLI")
 }
+
+// TestConfigAppStore_EffectivePathsAndNoSolidification 验证未显式配置 paths
+// 的客户端下发解析后的有效默认路径,且 GET→PUT 往返绝不把默认路径固化写进 config.toml。
+func TestConfigAppStore_EffectivePathsAndNoSolidification(t *testing.T) {
+	geminiHome := filepath.Join(t.TempDir(), "gemini-home")
+	t.Setenv("GEMINI_CLI_HOME", geminiHome)
+
+	initial := "data_dir = \"" + filepath.ToSlash(t.TempDir()) + "\"\n\n" +
+		"[clients.claude]\nenabled = true\n\n" +
+		"[clients.claude.paths]\nprojects_dir = \"~/.claude/projects\"\n\n" +
+		"[clients.codex]\nenabled = true\n\n" +
+		"[clients.codex.paths]\nstate_dir = \"~/custom-codex\"\n\n" +
+		"[clients.mimocode]\nenabled = false\n"
+	home := setupConfigHome(t, initial)
+	store := newRealConfigStore(t, home)
+	h, _ := newTestServer(t, WithConfigStore(store))
+	ctx := context.Background()
+
+	// 1. 缺段旧配置 GET /api/config:未显式配置路径的客户端 paths 仍为空,
+	//    effective_paths 携带解析后的有效默认路径(含 codex 派生与 GEMINI_CLI_HOME)。
+	rec := doGet(h, "/api/config")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config 应 200,实际 %d:\n%s", rec.Code, rec.Body.String())
+	}
+	var view ConfigView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("解析 GET /api/config 失败: %v", err)
+	}
+	byName := map[string]ClientDraft{}
+	for _, c := range view.Config.Clients {
+		byName[c.Name] = c
+	}
+
+	if got := byName["mimocode"]; len(got.Paths) != 0 || got.EffectivePaths["db"] != "~/.local/share/mimocode/mimocode.db" {
+		t.Errorf("mimocode 应为空 paths + ~/ 缩写默认 effective_paths,实际 %+v", got)
+	}
+	if got := byName["antigravity"]; len(got.Paths) != 0 ||
+		got.EffectivePaths["app_dir"] != "~/.gemini/antigravity" ||
+		got.EffectivePaths["cli_dir"] != "~/.gemini/antigravity-cli" ||
+		got.EffectivePaths["ide_dir"] != "~/.gemini/antigravity-ide" {
+		t.Errorf("antigravity 应为空 paths + ~/ 缩写三端默认 effective_paths,实际 %+v", got)
+	}
+	if got := byName["gemini"]; len(got.Paths) != 0 || got.EffectivePaths["data_dir"] != filepath.Join(geminiHome, ".gemini", "tmp") {
+		t.Errorf("gemini 在 home 外的 GEMINI_CLI_HOME 应保留绝对路径,实际 %+v", got)
+	}
+	if got := byName["codex"]; got.Paths["state_dir"] != "~/custom-codex" || got.Paths["sessions_dir"] != "" ||
+		got.EffectivePaths["state_dir"] != "~/custom-codex" ||
+		got.EffectivePaths["sessions_dir"] != "~/custom-codex/sessions" {
+		t.Errorf("codex 应保留显式 state_dir 并派生 ~/custom-codex/sessions,实际 %+v", got)
+	}
+
+	// 2. 缺段旧配置启用 mimocode 并修改 poll_interval 经 HTTP PUT 保存(刻意保留
+	//    view.Config 中携带的 EffectivePaths,验证后端完全忽略该只读字段):
+	//    落盘 config.toml 不得出现未显式配置的 [clients.<name>.paths]。
+	draft := view.Config
+	draft.Daemon.PollInterval = 15
+	for i := range draft.Clients {
+		if draft.Clients[i].Name == "mimocode" {
+			draft.Clients[i].Enabled = true
+		}
+	}
+	putRec := doRequest(h, http.MethodPut, "/api/config", map[string]any{
+		"revision": view.Revision,
+		"config":   draft,
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config 应 200,实际 %d:\n%s", putRec.Code, putRec.Body.String())
+	}
+	var putRes ConfigApplyResult
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putRes); err != nil {
+		t.Fatalf("解析 PUT 响应失败: %v", err)
+	}
+	if !putRes.Changed {
+		t.Errorf("修改 poll_interval 与启用 mimocode 应 changed=true")
+	}
+	putByName := map[string]ClientDraft{}
+	for _, c := range putRes.Config.Clients {
+		putByName[c.Name] = c
+	}
+	if got := putByName["mimocode"]; !got.Enabled || len(got.Paths) != 0 ||
+		got.EffectivePaths["db"] != "~/.local/share/mimocode/mimocode.db" {
+		t.Errorf("PUT 响应应返回落盘后的 mimocode(空 paths + 有效 effective_paths),实际 %+v", got)
+	}
+
+	rawBytes, err := os.ReadFile(filepath.Join(home, ".token-usage", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(rawBytes)
+	for _, forbidden := range []string{
+		"[clients.mimocode.paths]",
+		"[clients.antigravity.paths]",
+		"[clients.gemini.paths]",
+		"mimocode.db",
+		"antigravity-cli",
+		"sessions_dir",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("PUT 往返不得将默认路径 %q 固化写入 config.toml:\n%s", forbidden, raw)
+		}
+	}
+	if !strings.Contains(raw, "projects_dir") || !strings.Contains(raw, "state_dir") {
+		t.Errorf("原本显式配置的路径应保留:\n%s", raw)
+	}
+
+	// 3. 已落盘配置再次原样 GET → PUT(仍携带 EffectivePaths):应 changed=false,
+	//    证明只读 effective_paths 不触发幽灵 diff 或重复写盘。
+	view2, err := store.Current(ctx)
+	if err != nil {
+		t.Fatalf("二次读取失败: %v", err)
+	}
+	res2, err := store.Apply(ctx, view2.Revision, view2.Config)
+	if err != nil {
+		t.Fatalf("原样保存失败: %v", err)
+	}
+	if res2.Changed {
+		t.Errorf("已落盘配置原样 GET→PUT 应 changed=false,实际 %+v", res2)
+	}
+
+	// 4. CurrentDefaults 返回空 paths + 完整 effective_paths。
+	def, err := store.CurrentDefaults(ctx)
+	if err != nil {
+		t.Fatalf("CurrentDefaults 失败: %v", err)
+	}
+	for _, c := range def.Clients {
+		if len(c.Paths) != 0 {
+			t.Errorf("defaults 客户端 %q paths 应为空,实际 %v", c.Name, c.Paths)
+		}
+		if len(c.EffectivePaths) == 0 {
+			t.Errorf("defaults 客户端 %q 应携带 effective_paths", c.Name)
+		}
+	}
+}

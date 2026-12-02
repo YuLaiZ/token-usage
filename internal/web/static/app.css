@@ -585,7 +585,9 @@ table.ctable tbody th,table.ctable tbody td{border-top:1px solid var(--line-soft
 table.ctable tbody td:nth-child(2){text-align:center}
 table.ctable tbody th:first-child{padding-left:14px}
 .ct-name b{font-size:12.5px;font-weight:650;color:var(--ink)}
-.ct-path{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font:500 10.5px/1.6 var(--mono);color:var(--quiet);word-break:break-all}
+.ct-path{font:500 10.5px/1.6 var(--mono);color:var(--quiet)}
+.ct-path-value{display:grid;gap:2px;min-width:0}
+.ct-path-text{min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .ct-na{color:var(--quiet);font:500 11px/1 var(--mono)}
 /* 客户端表：路由中间件单列（当前值 + 修改按钮，弹窗单选） */
 .ct-router{display:flex;gap:10px;align-items:center}
@@ -796,7 +798,7 @@ table.ctable tbody th:first-child{padding-left:14px}
   #client-table>tbody>tr>.ct-enabled{grid-column:2;padding:3px 0}
   #client-table>tbody>tr>.ct-path,#client-table>tbody>tr>.ct-router-cell{grid-column:1/-1}
   #client-table>tbody>tr>.ct-path{display:grid;gap:4px;font-size:11px;line-height:1.55}
-  #client-table .ct-path-value{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  #client-table .ct-path-value{display:grid;gap:3px;min-width:0}
   #client-table>tbody>tr>.ct-path::before{margin:0}
   .top-sessions table{min-width:0}
   .top-sessions table>tbody>tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px 14px;align-items:end;padding:12px}

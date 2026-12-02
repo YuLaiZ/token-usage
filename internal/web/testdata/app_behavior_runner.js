@@ -846,6 +846,12 @@ function applyStep(step, ctx) {
       ctx.byId("page-config").dispatch("input", { target: input });
       return;
     }
+    case "toggleClient": {
+      /* 客户端启用开关走 page-config 上的 [data-enable] 委托点击 */
+      const btn = ctx.make({ tag: "button", attrs: { "data-enable": String(step.value) } });
+      ctx.byId("page-config").dispatch("click", { target: btn });
+      return;
+    }
     case "locale": {
       const btn = ctx.localeButtons.find((b) => b.dataset.locale === step.value);
       if (!btn) throw new Error("no locale button " + step.value);
@@ -1072,6 +1078,7 @@ function buildReport(def, ctx, fatal, stepStates) {
     groupsHtml: byId("groups").innerHTML,
     cviewsHtml: byId("cviews").innerHTML,
     chartHtml: byId("chart").innerHTML,
+    clientTableHtml: byId("client-table").innerHTML,
     sessionsSub: byId("sessions-sub").textContent,
     sessionsBodyHtml: byId("sessions-body").innerHTML,
     locale: {
