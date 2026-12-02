@@ -119,6 +119,12 @@ func loadTUIConfigState(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%s: %w", ui.Bi("failed to load runtime config", "加载运行时配置失败"), err)
 	}
+	// 旧配置可能没有 Gemini CLI。补显示层，让详情页可启用新客户端而不改用户层。
+	if _, exists := display.Clients["gemini"]; !exists {
+		display.Clients["gemini"] = config.Client{Paths: map[string]string{
+			"data_dir": config.ResolveGeminiDataDir("", env.Home, os.Getenv("GEMINI_CLI_HOME")),
+		}}
+	}
 	return snap.Config, display, configapp.Revision(snap.Raw), nil
 }
 

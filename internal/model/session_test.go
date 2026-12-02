@@ -229,9 +229,9 @@ func TestClientToDisplayNames_ClaudeMultiMapping(t *testing.T) {
 	}
 }
 
-// TestClientToDisplayNames_AllConfigKeys 验证 9 个配置 key 全部登记。
+// TestClientToDisplayNames_AllConfigKeys 验证所有配置 key 已登记。
 func TestClientToDisplayNames_AllConfigKeys(t *testing.T) {
-	expected := []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"}
+	expected := []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity", "gemini"}
 	for _, key := range expected {
 		if _, ok := ClientToDisplayNames[key]; !ok {
 			t.Errorf("ClientToDisplayNames 缺少配置 key %q", key)
@@ -266,5 +266,18 @@ func TestMiMoSessionClient(t *testing.T) {
 	}
 	if ClientMiMoDesktop != "MiMo Desktop" {
 		t.Errorf("ClientMiMoDesktop = %q", ClientMiMoDesktop)
+	}
+}
+
+func TestGeminiCLIClientNames(t *testing.T) {
+	if RawClientGeminiCLI != "gemini_cli" || ClientGeminiCLI != "Gemini CLI" ||
+		RawClientToClient[RawClientGeminiCLI] != ClientGeminiCLI {
+		t.Fatal("Gemini CLI 的原始名或落库名发生变化")
+	}
+	if names := ClientToDisplayNames["gemini"]; len(names) != 1 || names[0] != ClientGeminiCLI {
+		t.Fatalf("Gemini CLI 查询映射 = %v", names)
+	}
+	if name := ClientKeyDisplayName("gemini"); name != ClientGeminiCLI {
+		t.Fatalf("Gemini CLI 监控展示名 = %q", name)
 	}
 }

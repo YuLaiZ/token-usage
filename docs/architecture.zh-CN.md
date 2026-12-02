@@ -40,7 +40,7 @@
 | `internal/update/` | 自更新核心（非 CLI）：版本解析、平台资产映射、`SHA256SUMS` 清单、GitHub Release 查询、下载、来源校验、安装编排。不依赖 `internal/cli` |
 | `internal/model/` | 数据模型（Message、Session、SyncCursor、RouterLog 等） |
 | `internal/db/` | SQLite 连接、Schema 迁移、各表 DAO |
-| `internal/collector/` | 采集引擎（9 个 client collector + CC Switch router adapter） |
+| `internal/collector/` | 采集引擎（10 个 client collector + CC Switch router adapter） |
 | `internal/engine/` | 采集编排（依赖装配、主循环、事务化写入、重试、结果校验） |
 | `internal/analyzer/` | 守护进程实时监控（JSONL watcher、SQLite poller、debounce、串行化锁） |
 | `internal/querier/` | 查询引擎（从 messages 实时聚合） |
@@ -65,6 +65,7 @@
 | MiMo Code + MiMo Desktop（共用同一数据库） | SQLite；按 `session.version` 区分产品归属（严格 `desktop-<hash>` → MiMo Desktop，其余全部 → MiMo Code） | `~/.local/share/mimocode/mimocode.db` |
 | DeepSeek Harness (DSH) | 拼接 zstd 帧的 JSONL（全量按文件扫描）；会话 header 带 cwd/parentSession/isSeeded，assistant 记录带四桶 usage | `~/.dsh/sessions` |
 | Antigravity App / CLI / IDE | JSONL transcript（周期全量按文件扫描）+ 伴生 SQLite 原生库（精确模型与耗时） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity-ide` |
+| Gemini CLI | 整文件 JSON 或追加式 JSONL，周期轮询时复用未变化会话的解析结果 | `~/.gemini/tmp` |
 
 > **Antigravity 伴生目录**：三个路径键（`app_dir`/`cli_dir`/`ide_dir`）各自独立——装了哪端就配哪端，未安装的端保留默认值即可，目录不存在会被静默跳过。`cli_dir` 之外，只要 `cli_dir` 的末段目录名是 `antigravity-cli`，采集器还会自动纳入同层的 `antigravity-acp` 目录；仅当 `cli_dir` 为默认值 `~/.gemini/antigravity-cli` 时，额外自动发现 `~/.cc-switch/agy/*/antigravity-cli` 与 `<t3_home>/{userdata,dev}/providers/antigravity/*/antigravity-acp`（`<t3_home>` 取环境变量 `T3CODE_HOME` 与 `~/.t3`）。这些目录的会话全部归 `Antigravity CLI`；升级备份目录 `antigravity-backup` 永不扫描。
 
@@ -86,7 +87,7 @@
 
 ```mermaid
 graph TB
-    A[9 个客户端 JSONL/SQLite] --> C[Collectors]
+    A[10 个客户端会话数据源] --> C[Collectors]
     R[CC Switch SQLite] --> RA[RouterAdapter]
     C --> M[(messages token 唯一真相)]
     C --> S[(sessions metadata)]
@@ -100,7 +101,7 @@ graph TB
 
 **说明**：
 
-- Collectors 读取 9 个客户端源，输出 `[]model.Message` + `[]model.Session`，在单事务内写入 `messages` 和 `sessions`。
+- Collectors 读取 10 个客户端源，输出 `[]model.Message` + `[]model.Session`，在单事务内写入 `messages` 和 `sessions`。
 - RouterAdapter 读取 CC Switch SQLite，输出 `[]model.RouterLog`，写入 `raw_router_logs`；随后查询归因——Claude 系按 `message_id`、Codex 按 session ID 加 300s 时间窗——把 `router_provider/router_model/router_name` 回填到 `messages`。对已配置 router 且支持归因的 client，其采集轮在 messages 入库后同样基于已入库的 `raw_router_logs` 行重算归因（Claude 按 `message_id`；Codex 对触达的 session 查两侧全量——该 session 的全部 proxy 行与全部 Codex messages——任何后续触达该 session 的采集轮都能修复跨日交错）——不限于 CLI 日期模式，daemon 轮因此覆盖「router 日志先入库、message 后入库」的交错。
 - `sync_state` 记录每个 client 各 source 的增量游标，collector 和 router adapter 各自读写自己的 source。另有一个内部键存于此：OpenCode 布局标记（`client='opencode'`、`source='opencode_layout'`）以 cursor_value 1/2（V1/V2）记录最近一次成功提交的增量采集所对应的表布局，布局切换据此检出，并与消息、游标在同一写事务内原子提交。
 - 全量采集（`collect all`）传入 `Dates=nil`，不使用 `collection_log` 的日期去重；`messages` 按 `(client, id)` UPSERT，因此可安全重复扫描。
@@ -133,6 +134,10 @@ Schema 位于 `internal/db/schema.go` 的 `migrateV1`（user_version=1）。
 mimocode 数据源产生两个正式 client：`MiMo Code`（CLI）与 `MiMo Desktop`（桌面应用），与 Claude Code/Claude Desktop 在单一 `mimocode` 配置键下的模式一致（config.toml、CLI 参数与配置 TUI——配置界面只显示配置键，不显示 client 名）。归属按共用 SQLite 库的 `session.version` 判定（`model.MiMoSessionClient`）：严格 `desktop-<hex-hash>` 归 `MiMo Desktop`；其余一切形态——`0.x` CLI 版本、`2.1.x` 序列、空值与未见过的形态——归 `MiMo Code`；provider/model 永不参与。v5 升级后会在下一次 mimocode 采集（包括 daemon 启动补采）自动执行可恢复、无损的 reconciliation，按上述规则重归属存量行（分批执行，每批单事务：合并另一侧历史行 → upsert 当前源值 → 删除已合并源侧行 → 推进 pending 游标 → 提交；源库中已消失的会话保持库内身份不动）。此后每个 mimocode 写批次还会按本轮触达会话的目标 client，先合并另一侧全部历史、再写当前值并在同一事务删除源侧；Desktop→Code 方向由 split-trigger bypass 保护，因此 session.version 双向变化都不会留下 `(client,id)` 双侧行或 token 双计。显式 `collect all --client mimocode` 会重新置 pending 并完整重跑 assignments reconciliation，包括源消息已删除的会话。query 可以安装迁移，但不会读取 MiMo 源库，因此会保留 pending 等待下一次 mimocode 采集。回滚兼容经「旧长名 → `MiMo Code` → `MiMo Desktop`」trigger 链生效，旧名写入会重置 pending 标记使回滚期在下一次 mimocode 采集时自愈。旧长名仅以 `model.LegacyClientXiaomiMiMoCode` 形式存在于迁移、兼容 trigger 与防御性展示兜底中，不是当前 client 名。
 
 `antigravity` 数据源遵循同一「一键多 client」模式，产生三个正式 client——`Antigravity App`、`Antigravity CLI` 与 `Antigravity IDE`：按会话所属数据根目录（`app_dir`/`cli_dir`/`ide_dir`）归属显示名，`collect --client antigravity` 一次采集三端，`query client` 分别展示。多端副本按有效请求数 → 最新时间 → App > CLI > IDE 裁决。无日期全量轮在同一事务内把旧端已入库的独有请求迁到赢家会话，并清理重复行。按日采集收敛本轮采到的消息 ID。Antigravity 的 `provider` 固定为 `Google`，不参与 router 归因。
+
+`gemini` 源按请求写入 `Gemini CLI`，供应商为 `Google`。从项目的 `chats/` 以及旧版的 `session-*` 直存布局读取会话。项目路径依次取 `.project_root`、相邻 `projects.json` 的项目目录名映射、会话的 `directories[0]`。JSONL 中后续同 ID 消息覆盖用量，`$patch` 不计费，`$rewindTo` 保留已发生的请求。守护进程启动补采，随后按 `daemon.poll_interval` 轮询。
+
+Gemini CLI 根据源总量判定输入是否已含缓存读。工具提示 token 并入新鲜输入，`input_tokens` 为新鲜输入加缓存读，`output_tokens` 为可见输出，`reasoning_tokens` 保留思考用量。总量为新鲜输入、缓存读、可见输出和思考之和。只有源总量时保留该值。缓存创建和耗时记为 0。
 
 ### messages 表 token 字段
 
@@ -326,7 +331,7 @@ daemon lock 是存活唯一真相源，PID/runtime-state 是**可降级**的定�
 1. 等待 analyzer 所有 monitor 就绪（ready barrier）；ctx 取消则不写 state、不 catch-up。
 2. 写 ready state（`monitor_ready=true, catch_up=pending`）；失败回传 fatal，daemon 立即取消 analyzer。
 3. 写 running state（`catch_up=running`）；失败时记录日志，不停 daemon，并继续 catch-up。
-4. 顺序 Submit catch-up（经 analyzer 串行化锁，与实时触发同一路径）：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 增量 cursor；claude/workbuddy/autoclaw/dsh/antigravity 无日期扫现存 JSONL；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。任一失败只累计该请求一次，不跳过后续。
+4. 顺序 Submit catch-up（经 analyzer 串行化锁，与实时触发同一路径）：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 增量 cursor；claude/workbuddy/autoclaw/dsh/antigravity/gemini 无日期扫描现存会话；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。任一失败只累计该请求一次，不跳过后续。
 5. 写 final state：0 失败 = `succeeded`，否则 = `failed` + 准确失败数；失败不停 daemon。
 
 catch-up 覆盖「最后一次手工 collect 到监听 ready」的窗口，因此只要 daemon 成功启动并完成 catch-up，期间产生的增量会被补采。catch-up 部分失败会在 `daemon status`（`catch_up=failed`）与 `errors` 中体现。
@@ -457,6 +462,12 @@ enabled = true
 [clients.antigravity]
 enabled = true
 
+[clients.gemini]
+enabled = false
+
+[clients.gemini.paths]
+data_dir = "~/.gemini/tmp"
+
 # 路由中间件（表名即实现类型，未来加新路由约定表名并在装配 switch 增 case）
 [routers.cc_switch]
 # db_path 不写即用默认 ~/.cc-switch/cc-switch.db
@@ -465,7 +476,7 @@ enabled = true
 "Zhipu AI Coding Plan" = "Zhipu GLM"
 
 [daemon]
-poll_interval = 30            # SQLitePoller 轮询间隔（秒）
+poll_interval = 30            # 周期采集轮询间隔（秒）
 autostart = false             # 开机自启（macOS launchd / Windows 注册表）
 
 [refresh]
@@ -491,7 +502,7 @@ max_days = 7
 1. 在 `internal/collector/` 实现 `Collector` 接口（`Name()`、`SyncSources()`、`Collect(CollectRequest) CollectResult`）。
 2. 在 `config/` 添加客户端配置结构，在 `defaults.go` 补默认路径。
 3. 在 `internal/engine/deps.go` 的 `NewDeps` 注册采集器实例。
-4. 在 `internal/analyzer/analyzer.go` 的 `setupFromConfig` 注册对应的监控源（JSONLWatcher 或 SQLitePoller）。周期轮询型客户端（如 DSH、Antigravity）改为注册 periodic submitter，并加入 daemon 的 startup catch-up 请求矩阵。
+4. 在 `internal/analyzer/analyzer.go` 的 `setupFromConfig` 注册对应的监控源（JSONLWatcher 或 SQLitePoller）。周期轮询型客户端（如 DSH、Antigravity、Gemini CLI）改为注册 periodic submitter，并加入 daemon 的 startup catch-up 请求矩阵。
 5. 设计日志协议（数据源结构）、poller/cursor 机制、`app_type→client` 映射（如涉及 router 关联）。
 6. 补齐对应测试（collector 单元测试、daemon 集成测试）。
 

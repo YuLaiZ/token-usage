@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/YuLaiZ/token-usage/internal/config"
 	"github.com/YuLaiZ/token-usage/internal/control"
 	"github.com/YuLaiZ/token-usage/internal/runtimecfg"
 	"github.com/YuLaiZ/token-usage/internal/service"
@@ -816,4 +817,29 @@ func TestConfigAppStore_UnrelatedSaveKeepsRefreshUnwritten(t *testing.T) {
 			t.Errorf("显式保存后磁盘应含 %q:\n%s", want, raw2)
 		}
 	}
+}
+
+func TestConfigDraftGeminiCLI(t *testing.T) {
+	cfg := &config.Config{Clients: map[string]config.Client{}}
+	draft := draftFromConfig(runtimecfg.UserSnapshot{Config: cfg, Exists: true})
+	for i, client := range draft.Clients {
+		if client.Name != "gemini" {
+			continue
+		}
+		if client.Enabled || client.Router != "" || len(client.Paths) != 0 {
+			t.Fatalf("旧配置里的 Gemini CLI 应使用零值草稿: %+v", client)
+		}
+		client.Enabled = true
+		client.Paths["data_dir"] = filepath.Join(t.TempDir(), "gemini")
+		draft.Clients[i] = client
+		next, err := draftToConfig(cfg, draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := next.Clients["gemini"]; !got.Enabled || got.Paths["data_dir"] != client.Paths["data_dir"] {
+			t.Fatalf("网页配置往返得到 %+v", got)
+		}
+		return
+	}
+	t.Fatal("旧配置的网页编辑模型缺少 Gemini CLI")
 }

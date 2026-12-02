@@ -424,7 +424,9 @@ const upsertMessageCols = `id, session_id, client, date, ts, model, provider,
 // Antigravity 同端 UPSERT 与跨端收敛共用最早有效时间的选择条件。
 const antigravityMessageEarlierTime = `excluded.ts > 0 AND (messages.ts <= 0 OR excluded.ts < messages.ts)`
 
-const upsertMessageEarlierTime = `CASE WHEN messages.client IN ('` + model.ClientAntigravityApp + `', '` +
+// Gemini CLI 同 ID 的后续记录会定稿用量和时间，包括补齐原先缺失的 timestamp。
+const upsertUseIncomingMessageAttribution = `CASE WHEN messages.client = '` + model.ClientGeminiCLI + `' THEN TRUE
+	WHEN messages.client IN ('` + model.ClientAntigravityApp + `', '` +
 	model.ClientAntigravityCLI + `', '` + model.ClientAntigravityIDE + `') THEN ` + antigravityMessageEarlierTime +
 	` ELSE excluded.ts < messages.ts END`
 
@@ -432,11 +434,11 @@ const upsertMessageEarlierTime = `CASE WHEN messages.client IN ('` + model.Clien
 // 形态共用，逐列语义见 UpsertMessages 注释）。
 const upsertMessageConflictClause = `
 ON CONFLICT(client, id) DO UPDATE SET
-	ts = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.ts ELSE messages.ts END,
-	date = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.date ELSE messages.date END,
-	session_id = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.session_id ELSE messages.session_id END,
-	directory = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.directory ELSE messages.directory END,
-	project = CASE WHEN ` + upsertMessageEarlierTime + ` THEN excluded.project ELSE messages.project END,
+	ts = CASE WHEN ` + upsertUseIncomingMessageAttribution + ` THEN excluded.ts ELSE messages.ts END,
+	date = CASE WHEN ` + upsertUseIncomingMessageAttribution + ` THEN excluded.date ELSE messages.date END,
+	session_id = CASE WHEN ` + upsertUseIncomingMessageAttribution + ` THEN excluded.session_id ELSE messages.session_id END,
+	directory = CASE WHEN ` + upsertUseIncomingMessageAttribution + ` THEN excluded.directory ELSE messages.directory END,
+	project = CASE WHEN ` + upsertUseIncomingMessageAttribution + ` THEN excluded.project ELSE messages.project END,
 	model = excluded.model,
 	provider = excluded.provider,
 	router_provider = CASE WHEN excluded.router_provider != '' THEN excluded.router_provider ELSE messages.router_provider END,
@@ -460,7 +462,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsert
 // UpsertMessages 批量 UPSERT 消息行（多值 INSERT 分块，行×列 ≤ 999 参数）。
 // 任何一批失败立即返回，让调用方事务回滚；同批/跨批重复键按出现顺序后者
 // 覆盖（多值语句内冲突按行序处理，与逐行执行语义一致）。
-// 归因（session_id/date/directory/project）取较早 ts 的版本；token/model/provider 总以新值覆盖；
+// 归因（session_id/date/directory/project）取较早 ts 的版本，Gemini CLI 取后续定稿版本。
+// token/model/provider 总以新值覆盖；
 // router_* 仅在 excluded 非空时覆盖（空不清除）。
 func UpsertMessages(ctx context.Context, q dbtx, messages []model.Message) (int, error) {
 	const cols = 21
@@ -499,7 +502,7 @@ VALUES (?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id,client) DO UPDATE SET
  directory=excluded.directory,
  project=excluded.project,
- title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE sessions.title END,
+ title=CASE WHEN excluded.title<>'' OR excluded.client='` + model.ClientGeminiCLI + `' THEN excluded.title ELSE sessions.title END,
  parent_id=excluded.parent_id,
  first_ts=CASE WHEN sessions.first_ts=0 OR (excluded.first_ts>0 AND excluded.first_ts<sessions.first_ts) THEN excluded.first_ts ELSE sessions.first_ts END,
  last_ts=CASE WHEN excluded.last_ts>sessions.last_ts THEN excluded.last_ts ELSE sessions.last_ts END,
@@ -638,7 +641,8 @@ func isCodexDisplayClient(client string) bool {
 // UpsertSessionMeta 写入会话最终元数据（directory/project/title/parent_id/first_ts/last_ts），
 // 不写 token 列（token 统计由 messages 账本聚合）。
 // title 为空时保留库中已有值：部分采集路径（如 Codex ChangedFile/rollout 全扫）在
-// 解析侧拿不到标题，空值覆盖会把其他路径补齐的标题冲掉。
+// 解析侧拿不到标题，空值覆盖会把其他路径补齐的标题冲掉。Gemini CLI 读完整会话，
+// 允许最新标题回退为空。
 // Codex App / Codex CLI 行额外写 title_source 并按来源优先级合并（见
 // upsertCodexSessionMetaSQL）；其余 client 走通用语句、不触碰 title_source 列
 // （mimocode 兼容 trigger 的 INSERT 列清单冻结不含该列，语义不受影响）。
@@ -736,7 +740,7 @@ ON CONFLICT(id,client) DO UPDATE SET
 ON CONFLICT(id,client) DO UPDATE SET
  directory=excluded.directory,
  project=excluded.project,
- title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE sessions.title END,
+ title=CASE WHEN excluded.title<>'' OR excluded.client='` + model.ClientGeminiCLI + `' THEN excluded.title ELSE sessions.title END,
  parent_id=excluded.parent_id,
  first_ts=CASE WHEN sessions.first_ts=0 OR (excluded.first_ts>0 AND excluded.first_ts<sessions.first_ts) THEN excluded.first_ts ELSE sessions.first_ts END,
  last_ts=CASE WHEN excluded.last_ts>sessions.last_ts THEN excluded.last_ts ELSE sessions.last_ts END,

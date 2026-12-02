@@ -385,3 +385,31 @@ func TestClientDetailPage_LegacyRouterFieldVisibleForClearing(t *testing.T) {
 		t.Errorf("存量 router 应预选, got %q", routerField.input.Value())
 	}
 }
+
+func TestGeminiClientCanBeEnabledInExistingConfig(t *testing.T) {
+	edit := &config.Config{Clients: map[string]config.Client{"codex": {Enabled: true}}}
+	path := "/fixture/.gemini/tmp"
+	display := &config.Config{Clients: map[string]config.Client{
+		"gemini": {Paths: map[string]string{"data_dir": path}},
+	}}
+	a := newAppForTest(edit, display, nil)
+	list := newClientsPage(a)
+	if !contains(list.View(), "gemini") {
+		t.Fatal("客户端列表缺少 Gemini CLI")
+	}
+	detail := newClientDetailPage(a, "gemini")
+	if len(detail.fields) != 1 || detail.fields[0].key != "data_dir" || detail.fields[0].input.Placeholder != path {
+		t.Fatalf("Gemini CLI 详情字段 = %+v", detail.fields)
+	}
+	if err := detail.commit(); err != nil || a.dirty() {
+		t.Fatalf("只查看详情应保留用户配置，err=%v 草稿=%+v", err, a.draft)
+	}
+	detail.toggle = detail.toggle.Update(tea.KeyMsg{Type: tea.KeySpace})
+	detail.fields[0].input.SetValue("/fixture/custom")
+	if err := detail.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.draft.Clients["gemini"]; !c.Enabled || c.Paths["data_dir"] != "/fixture/custom" || c.Router != "" {
+		t.Fatalf("Gemini CLI 草稿 = %+v", c)
+	}
+}

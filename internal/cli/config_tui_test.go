@@ -106,6 +106,7 @@ func TestNewTUIApplyFunc_FixedConfirmFalse(t *testing.T) {
 }
 
 func TestLoadTUIConfigState_DerivesDraftDisplayAndRevisionFromOneSnapshot(t *testing.T) {
+	t.Setenv("GEMINI_CLI_HOME", "")
 	home := setupHomeConfig(t, "data_dir = \"~/data\"\n[daemon]\npoll_interval = 15\n")
 	path := runtimecfg.ConfigPath(home)
 	raw, err := os.ReadFile(path)
@@ -123,6 +124,12 @@ func TestLoadTUIConfigState_DerivesDraftDisplayAndRevisionFromOneSnapshot(t *tes
 	}
 	if display.DataDir != filepath.Join(home, "data") || display.Daemon.PollInterval != 15 {
 		t.Errorf("display 应从同一 snapshot 解析有效值，got %+v", display)
+	}
+	if _, exists := draft.Clients["gemini"]; exists {
+		t.Fatal("TUI 应保留旧配置的用户层")
+	}
+	if got := display.Clients["gemini"]; got.Enabled || got.Paths["data_dir"] != filepath.Join(home, ".gemini", "tmp") {
+		t.Fatalf("TUI Gemini CLI 默认显示 = %+v", got)
 	}
 	if !bytes.Equal(revision, configapp.Revision(raw)) {
 		t.Error("revision 必须来自同一 snapshot 的 raw bytes")

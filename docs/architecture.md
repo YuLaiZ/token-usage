@@ -40,7 +40,7 @@
 | `internal/update/` | Self-update core (non-CLI): version parsing, platform asset mapping, the `SHA256SUMS` manifest, GitHub Release lookup, download, source verification, and install orchestration. Does not depend on `internal/cli`. |
 | `internal/model/` | Data models such as Message, Session, SyncCursor, and RouterLog. |
 | `internal/db/` | SQLite connections, schema migration, and table DAOs. |
-| `internal/collector/` | Collection engine: nine client collectors plus the CC Switch router adapter. |
+| `internal/collector/` | Collection engine: ten client collectors plus the CC Switch router adapter. |
 | `internal/engine/` | Collection orchestration: dependency assembly, main loop, transactional writes, retries, and result validation. |
 | `internal/analyzer/` | Daemon real-time monitoring: JSONL watcher, SQLite poller, debounce, and serialization lock. |
 | `internal/querier/` | Query engine that aggregates directly from `messages`. |
@@ -65,6 +65,7 @@
 | MiMo Code + MiMo Desktop (one shared database) | SQLite; sessions are attributed per product via `session.version` (strict `desktop-<hash>` → MiMo Desktop, everything else → MiMo Code) | `~/.local/share/mimocode/mimocode.db` |
 | DeepSeek Harness (DSH) | JSONL with concatenated zstd frames (full scan by file); the session header carries cwd/parentSession/isSeeded, assistant records carry four-bucket usage | `~/.dsh/sessions` |
 | Antigravity App / CLI / IDE | JSONL transcript (periodic full scan by file) + companion native SQLite databases (exact model and duration) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide` |
+| Gemini CLI | Whole-file JSON or append-only JSONL, with cached parsing for unchanged session files | `~/.gemini/tmp` |
 
 > **Antigravity companion directories**: the three path keys (`app_dir`/`cli_dir`/`ide_dir`) are independent — configure only the surfaces you use and leave the rest at their defaults, since a missing directory is silently skipped. Beyond `cli_dir` itself, the collector also picks up a sibling `antigravity-acp` directory as long as the last path element of `cli_dir` is `antigravity-cli`; when `cli_dir` is at its default `~/.gemini/antigravity-cli`, it additionally auto-discovers `~/.cc-switch/agy/*/antigravity-cli` and `<t3_home>/{userdata,dev}/providers/antigravity/*/antigravity-acp` (`<t3_home>` resolves from the `T3CODE_HOME` environment variable and `~/.t3`). Sessions from all of these directories are attributed to `Antigravity CLI`, and the `antigravity-backup` upgrade-backup directory is never scanned.
 
@@ -86,7 +87,7 @@
 
 ```mermaid
 graph TB
-    A["9 client JSONL/SQLite sources"] --> C[Collectors]
+    A["10 client session data sources"] --> C[Collectors]
     R["CC Switch SQLite"] --> RA[RouterAdapter]
     C --> M[("messages: token source of truth")]
     C --> S[("sessions: metadata")]
@@ -100,7 +101,7 @@ graph TB
 
 **Notes**:
 
-- Collectors read the nine client sources and produce `[]model.Message` plus `[]model.Session`; both are written to `messages` and `sessions` in one transaction.
+- Collectors read the ten client sources and produce `[]model.Message` plus `[]model.Session`; both are written to `messages` and `sessions` in one transaction.
 - The RouterAdapter reads CC Switch SQLite and produces `[]model.RouterLog`, which is written to `raw_router_logs`; it then queries attribution — by `message_id` for the Claude family, or by session ID plus a 300s time window for Codex — and backfills `router_provider`/`router_model`/`router_name` in `messages`. For a client with a router configured that supports attribution, collection rounds also recompute attribution against the already-staged `raw_router_logs` rows after their messages are persisted (Claude by `message_id`; Codex queries both sides in full for the touched sessions — every proxy row and every Codex message — so any later round touching a session repairs cross-day interleavings); this is not limited to the CLI date mode, so daemon rounds cover the interleaving where router logs land before the message does.
 - `sync_state` records the incremental cursor for every source of each client. Collectors and router adapters read and write their own sources independently. One internal key also lives here: the OpenCode layout marker (`client='opencode'`, `source='opencode_layout'`) stores the table layout of the latest successfully committed incremental collection (cursor_value 1/2 = V1/V2), so a layout switch is detected and committed atomically with the messages and cursors in the same write transaction.
 - Full collection (`collect all`) passes `Dates=nil`, so it does not consult `collection_log` date deduplication. Repeated scans remain safe because `messages` uses `(client, id)` UPSERT.
@@ -133,6 +134,10 @@ The schema is in `migrateV1` in `internal/db/schema.go` (`user_version=1`).
 The mimocode source produces two canonical clients: `MiMo Code` (CLI) and `MiMo Desktop` (the desktop app), mirroring Claude Code/Claude Desktop under the single `mimocode` config key (config.toml, CLI flags, and the config TUI — the config UI never shows the client names). Attribution is decided per session from `session.version` in the shared SQLite database (`model.MiMoSessionClient`): a strict `desktop-<hex-hash>` version belongs to `MiMo Desktop`; every other form — `0.x` CLI versions, the `2.1.x` series, empty or unseen version shapes — belongs to `MiMo Code`; provider/model never participate. After a v5 upgrade an automatic, resumable, lossless reconciliation re-keys existing rows by these rules on the next mimocode collection, including daemon startup catch-up (batched, each batch a single transaction: merge opposite-client history → upsert current source values → delete merged source rows → advance the pending cursor → commit; sessions that no longer exist in the source database keep their stored identity untouched). Every later mimocode write batch also builds a target client per touched session, merges all opposite-client history before writing current values, then deletes the source side in the same transaction; the split-trigger bypass protects the Desktop-to-Code direction. This makes session-version changes safe in both directions without duplicate `(client,id)` rows or token double counting. An explicit `collect all --client mimocode` re-arms pending and reruns the complete assignment reconciliation, including sessions with no remaining source messages. A query may install the migration but does not read the MiMo source database, so it leaves reconciliation pending. Rollback compatibility works through the trigger chain legacy name → `MiMo Code` → `MiMo Desktop`, with legacy writes re-arming the pending marker so a rolled-back period self-heals on the next mimocode collection. The legacy long name survives only as `model.LegacyClientXiaomiMiMoCode` for the migrations, the compatibility triggers, and a defensive display fallback — it is not a current client name.
 
 The `antigravity` source follows the same one-key-many-clients pattern with three canonical clients — `Antigravity App`, `Antigravity CLI`, and `Antigravity IDE`: sessions are attributed by the data root they live under (`app_dir`/`cli_dir`/`ide_dir`), `collect --client antigravity` collects all three surfaces in one pass, and `query client` shows them separately. One source copy wins by valid-request count, then latest time, then App > CLI > IDE. An unfiltered scan moves previously collected requests unique to another surface into the winning session and removes duplicate rows in the same transaction. A date-filtered scan reconciles the message IDs collected in that run. Antigravity's `provider` is fixed to `Google` and does not participate in router attribution.
+
+The `gemini` source records requests as `Gemini CLI` with provider `Google`. It reads project `chats/` directories and legacy `session-*` files. Project attribution comes from `.project_root`, the adjacent `projects.json` slug mapping, or the first recorded workspace directory, in that order. Later JSONL records of the same message replace its usage, `$patch` records carry no new usage, and `$rewindTo` preserves requests already made. Daemon catch-up reads existing sessions at startup and then polls at `daemon.poll_interval`.
+
+Gemini CLI uses the reported total to detect whether input already includes cache reads. Tool prompt tokens count as fresh input. `input_tokens` is fresh input plus cache reads, `output_tokens` is visible output, and `reasoning_tokens` records thoughts. The total sums fresh input, cache reads, visible output, and thoughts. A record with only a reported total keeps that value. Cache creation and duration are recorded as zero.
 
 ### Token Columns in `messages`
 
@@ -326,7 +331,7 @@ This contract covers PID files, runtime-state, and `config.toml` (written by `Ap
 1. Wait for every analyzer monitor to be ready (the ready barrier); if the context is canceled, write no state and perform no catch-up.
 2. Write ready state (`monitor_ready=true, catch_up=pending`); a failure is fatal, and the daemon immediately cancels the analyzer.
 3. Write running state (`catch_up=running`); on failure, log the failure, keep the daemon running, and continue with catch-up.
-4. Submit catch-up work in order through the analyzer serialization lock, following enabled client names in ascending order. For each client, send the client-source request first (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh/antigravity scan existing JSONL with no date; Codex does state increment first then a full rollout scan), then the client's router incremental request if configured. Any failure is counted once for that request and does not skip later work.
+4. Submit catch-up work in order through the analyzer serialization lock, following enabled client names in ascending order. For each client, send the client-source request first (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh/antigravity/gemini scan existing sessions with no date; Codex does state increment first then a full rollout scan), then the client's router incremental request if configured. Any failure is counted once for that request and does not skip later work.
 5. Write final state: zero failures means `succeeded`; otherwise `failed` plus the exact failure count. Failures do not stop the daemon.
 
 Catch-up covers the window from the last manual collection until monitoring is ready. As long as the daemon starts successfully and finishes catch-up, incremental data created in that window is collected. Partial catch-up failure appears in `daemon status` (`catch_up=failed`) and `errors`.
@@ -457,6 +462,12 @@ enabled = true
 [clients.antigravity]
 enabled = true
 
+[clients.gemini]
+enabled = false
+
+[clients.gemini.paths]
+data_dir = "~/.gemini/tmp"
+
 # Router middleware: its table name is the implementation type. For a future router,
 # add its table and add a case to the assembly switch.
 [routers.cc_switch]
@@ -466,7 +477,7 @@ enabled = true
 "Zhipu AI Coding Plan" = "Zhipu GLM"
 
 [daemon]
-poll_interval = 30            # SQLitePoller interval in seconds
+poll_interval = 30            # Collection polling interval in seconds
 autostart = false             # Autostart (macOS launchd / Windows Registry)
 
 [refresh]
@@ -492,7 +503,7 @@ Adding a client collector requires all of the following; configuration alone can
 1. Implement the `Collector` interface in `internal/collector/` (`Name()`, `SyncSources()`, `Collect(CollectRequest) CollectResult`).
 2. Add the client configuration structure in `config/` and its default paths in `defaults.go`.
 3. Register the collector instance in `NewDeps` in `internal/engine/deps.go`.
-4. Register its monitor source in `setupFromConfig` in `internal/analyzer/analyzer.go` (a JSONLWatcher or SQLitePoller). Periodic-polling clients such as DSH and Antigravity instead register a periodic submitter and are added to the daemon's startup catch-up request matrix.
+4. Register its monitor source in `setupFromConfig` in `internal/analyzer/analyzer.go` (a JSONLWatcher or SQLitePoller). Periodic-polling clients such as DSH, Antigravity, and Gemini CLI instead register a periodic submitter and are added to the daemon's startup catch-up request matrix.
 5. Design the log protocol (source structure), poller/cursor mechanism, and `app_type→client` mapping if router association is involved.
 6. Add corresponding tests (collector unit tests and daemon integration tests).
 

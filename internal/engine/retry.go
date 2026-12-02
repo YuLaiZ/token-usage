@@ -17,25 +17,27 @@ import (
 	"github.com/YuLaiZ/token-usage/internal/ui"
 )
 
-const (
-	antigravityErrorPrefix = "antigravity "
-	// 带日期的失败有独立标记。已有的无标记错误可能来自历史全量轮。
-	antigravityDatedErrorPrefix = antigravityErrorPrefix + "[date] "
-)
+// fullScanErrorSource 标记无日期采集失败需要按来源全量重试的客户端。
+func fullScanErrorSource(source string) bool {
+	return source == "antigravity" || source == "gemini"
+}
 
-// retryGroup 按 (date, source) 分组；Antigravity 需要全量补采时 date 为空。
+func datedCollectErrorPrefix(source string) string {
+	return source + " [date] "
+}
+
+// retryGroup 按 (date, source) 分组；需要全量补采时 date 为空。
 type retryGroup struct {
 	date   string
 	source string
 }
 
 func groupByDateSource(errs []model.CollectionError) []retryGroup {
-	fullAntigravity := false
+	fullSources := make(map[string]bool)
 	for _, e := range errs {
-		if e.Source == "antigravity" && strings.HasPrefix(e.Message, antigravityErrorPrefix) &&
-			!strings.HasPrefix(e.Message, antigravityDatedErrorPrefix) {
-			fullAntigravity = true
-			break
+		if fullScanErrorSource(e.Source) && strings.HasPrefix(e.Message, e.Source+" ") &&
+			!strings.HasPrefix(e.Message, datedCollectErrorPrefix(e.Source)) {
+			fullSources[e.Source] = true
 		}
 	}
 
@@ -43,7 +45,7 @@ func groupByDateSource(errs []model.CollectionError) []retryGroup {
 	var groups []retryGroup
 	for _, e := range errs {
 		group := retryGroup{date: e.Date, source: e.Source}
-		if fullAntigravity && e.Source == "antigravity" {
+		if fullSources[e.Source] {
 			group.date = ""
 		}
 		if !seen[group] {
@@ -116,9 +118,9 @@ func RunRetryWithDepsContext(ctx context.Context, deps *Deps, usageDB *db.DB, cl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fullAntigravity := group.source == "antigravity" && group.date == ""
+		fullScan := fullScanErrorSource(group.source) && group.date == ""
 		dateLabel := group.date
-		if fullAntigravity {
+		if fullScan {
 			dateLabel = ui.Bi("all dates", "全部日期")
 		}
 		// 未知或禁用 collector 没有发生真实采集，不递增 retry_count。
@@ -132,7 +134,7 @@ func RunRetryWithDepsContext(ctx context.Context, deps *Deps, usageDB *db.DB, cl
 		}
 		var updated int64
 		retryReq := collector.CollectRequest{}
-		if fullAntigravity {
+		if fullScan {
 			updated, err = db.IncrementRetryCountBySource(ctx, usageDB, group.source)
 		} else {
 			retryReq.Dates = []string{group.date}

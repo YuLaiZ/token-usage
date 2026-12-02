@@ -27,6 +27,13 @@ func newClientsPage(app *App) *clientsPage {
 	for n := range app.draft.Clients {
 		names = append(names, n)
 	}
+	if app.display != nil {
+		for n := range app.display.Clients {
+			if _, exists := app.draft.Clients[n]; !exists {
+				names = append(names, n)
+			}
+		}
+	}
 	sort.Strings(names)
 	return &clientsPage{app: app, names: names}
 }
@@ -288,7 +295,7 @@ func (p *clientDetailPage) delegateInput(msg tea.Msg) *clientDetailPage {
 // 与 diskBaseline(cloneConfig 保留原态)DeepEqual 一致,避免 dirty 误报。
 // 本页字段均非 numeric(布尔 toggle / router 选择 / path 文本),无校验失败路径,恒返回 nil。
 func (p *clientDetailPage) commit() error {
-	c := p.app.draft.Clients[p.name]
+	c, existed := p.app.draft.Clients[p.name]
 	c.Enabled = p.toggle.Value()
 	// router 字段:按 isRouter 标志定位(非 router-capable 客户端默认无该字段、
 	// 存量清除时可能不在 index 0),值必须落在 registry 枚举内,否则归一化为空
@@ -316,7 +323,9 @@ func (p *clientDetailPage) commit() error {
 			delete(c.Paths, f.key) // 用户清空已有值:仅当 Paths 非 nil 时删
 		}
 	}
-	p.app.draft.Clients[p.name] = c
+	if existed || c.Enabled || c.Router != "" || len(c.Paths) > 0 {
+		p.app.draft.Clients[p.name] = c
+	}
 	return nil
 }
 

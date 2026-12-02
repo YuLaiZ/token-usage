@@ -1,17 +1,19 @@
 package runtimecfg
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/YuLaiZ/token-usage/internal/config"
 )
 
-// TestRegisteredClients_FixedContent registry 固定包含 9 个 client。
+// TestRegisteredClients_FixedContent registry 固定包含受支持的 client。
 // 顺序无关，只校验集合一致。
 func TestRegisteredClients_FixedContent(t *testing.T) {
 	got := RegisteredClients()
-	want := map[string]bool{"claude": true, "codex": true, "opencode": true, "workbuddy": true, "zcode": true, "autoclaw": true, "mimocode": true, "dsh": true, "antigravity": true}
+	want := map[string]bool{"claude": true, "codex": true, "opencode": true, "workbuddy": true, "zcode": true, "autoclaw": true, "mimocode": true, "dsh": true, "antigravity": true, "gemini": true}
 	if len(got) != len(want) {
 		t.Fatalf("RegisteredClients 返回 %d 个，want %d 个 (%v)", len(got), len(want), got)
 	}
@@ -65,6 +67,7 @@ func TestRegisteredClientPathKeys_FixedContent(t *testing.T) {
 		{"zcode", []string{"db"}},
 		{"autoclaw", []string{"sessions_dir"}},
 		{"antigravity", []string{"app_dir", "cli_dir", "ide_dir"}},
+		{"gemini", []string{"data_dir"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.client, func(t *testing.T) {
@@ -298,5 +301,51 @@ func TestStandardProvider_SkipsUnknownClient(t *testing.T) {
 	runProvider(t, cfg, "/h", "linux") // unknown 被跳过，不 panic
 	if _, ok := cfg.Clients["unknown"]; !ok {
 		t.Fatal("unknown client 应仍存在（provider 不删除，只跳过补默认）")
+	}
+}
+
+func TestGeminiEffectiveDataDirPrecedence(t *testing.T) {
+	home := t.TempDir()
+	cliHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GEMINI_CLI_HOME", "")
+	env := ResolveEnv{Home: home, GOOS: runtime.GOOS, DefaultPaths: NewStandardProvider()}
+	check := func(path, want string) {
+		t.Helper()
+		user := &config.Config{Clients: map[string]config.Client{"gemini": {Paths: map[string]string{"data_dir": path}}}}
+		effective, err := ResolveEffectiveConfig(user, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := effective.Clients["gemini"]; got.Enabled || got.Paths["data_dir"] != want {
+			t.Fatalf("Gemini CLI 有效配置 = %+v，期望路径 %q，默认禁用", got, want)
+		}
+		if got := user.Clients["gemini"].Paths["data_dir"]; got != path {
+			t.Fatalf("覆盖了原配置: %q", got)
+		}
+	}
+	homeDefault := filepath.Join(home, ".gemini", "tmp")
+	check("", homeDefault)
+	t.Setenv("GEMINI_CLI_HOME", cliHome)
+	canonical := filepath.Join(cliHome, ".gemini", "tmp")
+	check("~/.gemini/tmp", canonical)
+	fallback := filepath.Join(cliHome, "tmp")
+	if err := os.MkdirAll(fallback, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check(homeDefault, fallback)
+	if err := os.MkdirAll(canonical, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check(homeDefault, canonical)
+	check("~/explicit", filepath.Join(home, "explicit"))
+
+	if ClientSupportsRouter("gemini") {
+		t.Fatal("Gemini CLI 不支持 router 归因")
+	}
+	user := &config.Config{Clients: map[string]config.Client{"gemini": {Router: "cc_switch"}}}
+	if err := ValidateUserConfigForWrite(user); err == nil {
+		t.Fatal("保存时应拒绝给 Gemini CLI 绑定 router")
 	}
 }

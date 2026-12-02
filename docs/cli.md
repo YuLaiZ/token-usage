@@ -197,11 +197,11 @@ token-usage collect retry
 | `collect [date]` | Incrementally collects all enabled clients for today or a specified date; reads router logs and backfills attribution during collection. | `--client`, `--force` |
 | `collect all` | Two-phase full collection: phase A scans all historical `messages` client by client without consulting `collection_log` (failure of one client does not stop the others); phase B fully backfills attribution for clients with a router configured. Messages use idempotent `(client, id)` UPSERT, so it is safe to rerun. | `--client` |
 | `collect router --client <name>` | Full router backfill only: does not call client collectors, write `collection_log`/`collection_errors`, or advance a cursor. | `--client` (**required**) |
-| `collect retry` | Retries unresolved `collection_errors` by date and source. A failed full Antigravity scan is retried across all dates. | `--client` |
+| `collect retry` | Retries unresolved `collection_errors` by date and source. A failed full Antigravity or Gemini CLI scan is retried across all dates. | `--client` |
 
 Flags:
 
-- `--client <name>`: limits work to one client. The client must exist in configuration and have `enabled=true`; an unknown client and a disabled client each produce a distinct error. Valid values are the configured client-section names: `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, and `antigravity` (one key collects the Antigravity App, CLI, and IDE surfaces together).
+- `--client <name>`: limits work to one client. The client must exist in configuration and have `enabled=true`; an unknown client and a disabled client each produce a distinct error. Valid values are the configured client-section names: `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, `antigravity`, and `gemini`. The `antigravity` key collects the Antigravity App, CLI, and IDE surfaces together.
 - `--force` (only on `collect [date]` itself): forces recollection and ignores `collection_log` deduplication. Subcommands do not accept this flag.
 
 Key points:
@@ -371,7 +371,7 @@ The date argument accepts the same forms as `collect`/`query`: a single `YYYYMMD
 
 Flags:
 
-- `--source <name>`: filters by data source (`claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, or `antigravity`).
+- `--source <name>`: filters by data source (`claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, `antigravity`, or `gemini`).
 - `--unresolved`: shows unresolved errors only.
 - `--format <fmt>`: output format, `table` (default, the framed table with the retry hint) or `json`. Invalid values are rejected before the database opens.
 
@@ -519,7 +519,9 @@ token-usage config set <key> <value> --confirm-migrate   # only when migrating d
 
 `log.dir` ignores leading and trailing whitespace before expanding `~`; whitespace-only values use `<data_dir>/logs`. Spaces inside a directory name are preserved. This rule is shared by runtime logging, autostart definitions, and daemon fallback output; the raw configuration value is preserved.
 
-Supported clients are `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, and `antigravity`. Their path keys are: Claude `projects_dir`; OpenCode `db`; Codex `state_dir`/`sessions_dir`; `mimocode` `db` (one database shared by Xiaomi MiMo Desktop and MiMo Code CLI); WorkBuddy `db`/`projects_dir`; ZCode `db`; AutoClaw `sessions_dir`; DSH `sessions_dir`; Antigravity `app_dir`/`cli_dir`/`ide_dir` (one key covering the Antigravity App, CLI, and IDE surfaces); `cli_dir` also picks up companion directories automatically (see [Architecture](architecture.md)).
+Supported clients are `claude`, `opencode`, `codex`, `mimocode`, `workbuddy`, `zcode`, `autoclaw`, `dsh`, `antigravity`, and `gemini`. Their path keys are: Claude `projects_dir`; OpenCode `db`; Codex `state_dir`/`sessions_dir`; `mimocode` `db` (one database shared by Xiaomi MiMo Desktop and MiMo Code CLI); WorkBuddy `db`/`projects_dir`; ZCode `db`; AutoClaw `sessions_dir`; DSH `sessions_dir`; Antigravity `app_dir`/`cli_dir`/`ide_dir` (one key covering the Antigravity App, CLI, and IDE surfaces); `cli_dir` also picks up companion directories automatically (see [Architecture](architecture.md)). Gemini CLI uses `data_dir`.
+
+Gemini CLI is disabled by default. Run `token-usage config set clients.gemini.enabled true` to enable it and `token-usage collect all --client gemini` to import historical sessions. The default root is `~/.gemini/tmp`. With `GEMINI_CLI_HOME` set, the default becomes `$GEMINI_CLI_HOME/.gemini/tmp`, falling back to `$GEMINI_CLI_HOME/tmp` when only the latter exists. An explicit non-default `clients.gemini.paths.data_dir` takes precedence.
 
 Claude's `projects_dir` remains the single configured root (its semantics are unchanged); on top of it the collector automatically scans CC Switch's per-account session directories (`~/.cc-switch/claude-accounts/*/config/projects`, where CC Switch 4.0.21+ multi-account "Open Terminal" sessions are written) — no configuration needed and silent when absent. The daemon watcher also watches the account root, so account sessions get runtime incremental collection. Other manually relocated `CLAUDE_CONFIG_DIR` locations are not covered.
 
@@ -627,7 +629,7 @@ Ordering contract (`daemon.startupCoordinator`):
 1. Wait for every analyzer monitor to be ready (ready barrier); if the context is canceled, write no state and perform no catch-up.
 2. Write ready state (`monitor_ready=true, catch_up=pending`).
 3. Write running state (`catch_up=running`); if the write fails, log it and continue without stopping the daemon.
-4. Submit catch-up requests in order: enabled client names ascend; each client first gets a client-source request (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh/antigravity scan existing JSONL without a date; Codex does state incremental collection first and then a full rollout scan), then receives its router incremental request if configured.
+4. Submit catch-up requests in order: enabled client names ascend; each client first gets a client-source request (opencode/zcode/mimocode use incremental cursors; claude/workbuddy/autoclaw/dsh/antigravity/gemini scan existing sessions without a date; Codex does state incremental collection first and then a full rollout scan), then receives its router incremental request if configured.
 5. Write final state: zero failures means `succeeded`; otherwise `failed` with the exact failure count.
 
 Catch-up is submitted through the analyzer serialization lock (the same path as real-time triggers, guaranteeing ordering and mutual exclusion). Therefore, if the daemon starts successfully and completes catch-up, incremental data generated between daemon stop → collect → daemon start is collected and is not missed because monitoring was not ready. Partial catch-up failures appear in `daemon status` and `errors`.

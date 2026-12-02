@@ -21,6 +21,7 @@ func TestDefaultConfigTemplate_ContainsAllSections(t *testing.T) {
 		"[clients.mimocode]",
 		"[clients.dsh]",
 		"[clients.antigravity]",
+		"[clients.gemini]",
 		"[routers.cc_switch]",
 		"[daemon]",
 		"[log]",
@@ -86,6 +87,10 @@ func TestDefaultConfig_CanBeLoaded(t *testing.T) {
 		t.Errorf("Log.MaxDays = %d, want 7", cfg.Log.MaxDays)
 	}
 
+	if got := cfg.Clients["gemini"].Paths["data_dir"]; got != "~/.gemini/tmp" {
+		t.Errorf("gemini paths.data_dir = %q, want ~/.gemini/tmp", got)
+	}
+
 	// antigravity 三个路径键可正常解析且默认值与模板一致。
 	agPaths := cfg.Clients["antigravity"].Paths
 	for key, want := range map[string]string{
@@ -103,7 +108,7 @@ func TestDefaultConfig_CanBeLoaded(t *testing.T) {
 // 用户按需逐个开启，避免新装即全量采集与带出示例映射。
 func TestDefaultConfigTemplate_AllClientsDisabledByDefault(t *testing.T) {
 	template := DefaultConfigTemplate()
-	for _, name := range []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"} {
+	for _, name := range []string{"claude", "opencode", "codex", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity", "gemini"} {
 		section := "[" + "clients." + name + "]"
 		idx := strings.Index(template, section)
 		if idx < 0 {

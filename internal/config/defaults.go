@@ -82,6 +82,12 @@ app_dir = "~/.gemini/antigravity"       # Antigravity App 数据目录
 cli_dir = "~/.gemini/antigravity-cli"   # Antigravity CLI 数据目录
 ide_dir = "~/.gemini/antigravity-ide"   # Antigravity IDE 数据目录
 
+[clients.gemini]
+enabled = false
+
+[clients.gemini.paths]
+data_dir = "~/.gemini/tmp"             # Gemini CLI 会话数据目录
+
 # 路由中间件配置（支持多个）
 [routers.cc_switch]
 db_path = "~/.cc-switch/cc-switch.db"

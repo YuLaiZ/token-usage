@@ -18,6 +18,7 @@ var clientKeyDisplayNames = map[string]string{
 	"zcode":       "ZCode",
 	"mimocode":    "MiMo Code",
 	"antigravity": "Antigravity",
+	"gemini":      ClientGeminiCLI,
 }
 
 // ClientKeyDisplayName 返回配置键的展示名；未知键原样返回（不隐藏原始键，

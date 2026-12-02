@@ -77,6 +77,8 @@ func TestHasMonitorTargetsMatchesAssembly(t *testing.T) {
 				"antigravity": {Enabled: true},
 			},
 		}},
+		{"gemini client enabled", &config.Config{Clients: map[string]config.Client{"gemini": {Enabled: true}}}},
+		{"gemini client disabled", &config.Config{Clients: map[string]config.Client{"gemini": {Enabled: false}}}},
 		{"antigravity client disabled", &config.Config{
 			Clients: map[string]config.Client{
 				"antigravity": {Enabled: false},

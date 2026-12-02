@@ -323,6 +323,12 @@ func antigravityPeriodicConfigured(cfg *config.Config) bool {
 	return ok && clientCfg.Enabled
 }
 
+// geminiPeriodicConfigured 判断 Gemini CLI 的周期轮询是否启用。
+func geminiPeriodicConfigured(cfg *config.Config) bool {
+	clientCfg, ok := cfg.ClientConfig("gemini")
+	return ok && clientCfg.Enabled
+}
+
 // routerTargetConfigured 判定 client 是否启用、绑定了 router 且 router 配置
 // 有非空 db_path（SQLite 型 router poller 的装配条件）。
 func routerTargetConfigured(cfg *config.Config, clientCfg config.Client) bool {
@@ -359,7 +365,7 @@ func HasMonitorTargets(cfg *config.Config) bool {
 	if dshPeriodicConfigured(cfg) {
 		return true
 	}
-	if antigravityPeriodicConfigured(cfg) {
+	if antigravityPeriodicConfigured(cfg) || geminiPeriodicConfigured(cfg) {
 		return true
 	}
 	for _, clientCfg := range cfg.Clients {
@@ -459,6 +465,11 @@ func (a *Analyzer) setupFromConfig(cfg *config.Config, debounceDuration time.Dur
 	if antigravityPeriodicConfigured(cfg) {
 		agyReq := collector.CollectRequest{Source: collector.CollectSourceClient}
 		a.addPeriodicSubmitter("antigravity", agyReq, interval)
+	}
+
+	// Gemini CLI 同时有整文件 JSON 和追加式 JSONL，每轮由采集器检查文件指纹。
+	if geminiPeriodicConfigured(cfg) {
+		a.addPeriodicSubmitter("gemini", collector.CollectRequest{Source: collector.CollectSourceClient}, interval)
 	}
 
 	// client 源 SQLite poller 固定 Incremental 请求（OpenCode/ZCode/MiMoCode/Codex state DB）。

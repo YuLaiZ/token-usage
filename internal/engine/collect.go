@@ -55,8 +55,8 @@ func RunCollect(ctx context.Context, deps *Deps, usageDB *db.DB, log *slog.Logge
 	// 50 显示宽度截断（中文每字占 2 列），英文段必须极短以保住失败原因可见。
 	recordFailure := func(res *Result, source string, failedDates []string, stage string, cause error) {
 		prefix := source + " "
-		if source == "antigravity" && len(req.Dates) > 0 {
-			prefix = antigravityDatedErrorPrefix
+		if fullScanErrorSource(source) && len(req.Dates) > 0 {
+			prefix = datedCollectErrorPrefix(source)
 		}
 		wrapped := fmt.Errorf("%s%s: %w", prefix, stage, cause)
 		res.Err = errors.Join(res.Err, wrapped)
@@ -388,8 +388,13 @@ func persistClientBatch(
 	// Cowork 门命中（文件未变）的元数据更新：采集器已在写入前按会话 ID 裁决
 	// 副本来源，这里只把已确认的元数据落到既有会话行（UPDATE-only），并同步
 	// 该会话下消息的归因，不建行、不覆盖时间/token/父关系。
-	if len(collected.SessionMetaUpdates) > 0 {
-		if _, err := db.UpdateSessionMetaIfExists(ctx, tx, collected.SessionMetaUpdates); err != nil {
+	metaUpdates := collected.SessionMetaUpdates
+	if client == "gemini" {
+		// 项目标记可能在会话文件保持不变时更新，同步历史消息的项目归属。
+		metaUpdates = collected.Sessions
+	}
+	if len(metaUpdates) > 0 {
+		if _, err := db.UpdateSessionMetaIfExists(ctx, tx, metaUpdates); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("update session metadata", "更新 session metadata"), err)
 		}
 	}
@@ -501,8 +506,8 @@ func persistClientBatch(
 				return fmt.Errorf("%s: %w", ui.Bi("update collection_log", "更新 collection_log"), err)
 			}
 			var err error
-			if client == "antigravity" && len(req.Dates) > 0 {
-				_, err = db.ResolveErrorsByDateSourceAndPrefix(ctx, tx, date, client, antigravityDatedErrorPrefix)
+			if fullScanErrorSource(client) && len(req.Dates) > 0 {
+				_, err = db.ResolveErrorsByDateSourceAndPrefix(ctx, tx, date, client, datedCollectErrorPrefix(client))
 			} else {
 				_, err = db.ResolveErrorsByDateSource(ctx, tx, date, client)
 			}
@@ -519,12 +524,10 @@ func persistClientBatch(
 				return fmt.Errorf("%s: %w", ui.Bi("resolve historical errors", "恢复历史错误状态"), err)
 			}
 		}
-		// Antigravity 无日期完整成功轮按固定前缀结案：守护进程轮询曾把瞬态错误
-		// 登记在"今天"，而按日期结案只覆盖有历史消息的日期；完整成功轮按固定
-		// 前缀结案（仅 error_type='error'，不触碰 monitor 事件）。错误登记的
-		// "antigravity " 同时匹配全量轮和带日期标记的普通采集错误。
-		if client == "antigravity" && len(req.Dates) == 0 && req.ChangedFile == "" {
-			if _, err := db.ResolveErrorsByMessagePrefixes(ctx, tx, "antigravity", []string{antigravityErrorPrefix}); err != nil {
+		// 无日期错误可能登记在当天，即使恢复后只读到历史请求。
+		// 全量成功轮按来源前缀结案，不影响监控事件。
+		if fullScanErrorSource(client) && len(req.Dates) == 0 && req.ChangedFile == "" {
+			if _, err := db.ResolveErrorsByMessagePrefixes(ctx, tx, client, []string{client + " "}); err != nil {
 				return fmt.Errorf("%s: %w", ui.Bi("resolve historical errors", "恢复历史错误状态"), err)
 			}
 		}

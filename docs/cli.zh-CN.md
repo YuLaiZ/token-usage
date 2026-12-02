@@ -197,11 +197,11 @@ token-usage collect retry
 | `collect [日期]` | 对所有已启用客户端做一次增量采集（今天或指定日期），过程中同步读取 router 日志并回填归因 | `--client`、`--force` |
 | `collect all` | 两阶段全采：阶段 A 逐个 client 扫描全历史 messages，且不读取 `collection_log`（单 client 失败不阻断其他）；阶段 B 对配置了 router 的 client 全量回填归因。消息按 `(client, id)` 幂等 UPSERT，可安全重复执行。 | `--client` |
 | `collect router --client <name>` | 仅 router 全量回填，不调用 client collector、不写 `collection_log`/`collection_errors`、不推进 cursor | `--client`（**必填**） |
-| `collect retry` | 按日期和来源重试 `collection_errors` 中的未解决记录。Antigravity 全量采集失败时，重试覆盖全部日期 | `--client` |
+| `collect retry` | 按日期和来源重试 `collection_errors` 中的未解决记录。Antigravity 或 Gemini CLI 全量采集失败时，重试覆盖全部日期 | `--client` |
 
 标志：
 
-- `--client <name>`：限定单客户端（必须是配置中存在且 `enabled=true` 的；不存在报「未知客户端」，已禁用报「已禁用」）。有效值即配置中的 client 段名（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`；`antigravity` 一个键一次采集 Antigravity App/CLI/IDE 三端）。
+- `--client <name>`：限定单客户端（必须是配置中存在且 `enabled=true` 的；不存在报「未知客户端」，已禁用报「已禁用」）。有效值即配置中的 client 段名（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`/`gemini`；`antigravity` 一个键一次采集 Antigravity App/CLI/IDE 三端）。
 - `--force`（仅 `collect [日期]` 本身）：强制重新采集，忽略 `collection_log` 去重。子命令不接受此标志。
 
 要点：
@@ -371,7 +371,7 @@ token-usage errors [DATE|DATE-DATE]
 
 标志：
 
-- `--source <name>`：按数据源过滤（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`）。
+- `--source <name>`：按数据源过滤（`claude`/`opencode`/`codex`/`mimocode`/`workbuddy`/`zcode`/`autoclaw`/`dsh`/`antigravity`/`gemini`）。
 - `--unresolved`：只看未解决。
 - `--format <fmt>`：输出格式，`table`（默认，框线表加重试提示）或 `json`；非法值在打开数据库之前即被拒绝。
 
@@ -519,7 +519,9 @@ token-usage config set <key> <value> --confirm-migrate   # 仅迁移 data_dir �
 
 `log.dir` 先忽略前后空白再展开 `~`；纯空白值使用 `<data_dir>/logs`。目录名内部的空格保留。运行时日志、自启定义和 daemon 兜底输出遵守相同规则，原始配置值保持不变。
 
-受支持 client 为 `claude`、`opencode`、`codex`、`mimocode`、`workbuddy`、`zcode`、`autoclaw`、`dsh`、`antigravity`。path key 分别为：Claude `projects_dir`；OpenCode `db`；Codex `state_dir`/`sessions_dir`；`mimocode` `db`（Xiaomi MiMo Desktop 与 MiMo Code CLI 共用同一库）；WorkBuddy `db`/`projects_dir`；ZCode `db`；AutoClaw `sessions_dir`；DSH `sessions_dir`；Antigravity `app_dir`/`cli_dir`/`ide_dir`（一个键覆盖 Antigravity App/CLI/IDE 三端）；`cli_dir` 还会自动纳入伴生目录（发现规则见[架构设计](architecture.zh-CN.md)）。
+受支持 client 为 `claude`、`opencode`、`codex`、`mimocode`、`workbuddy`、`zcode`、`autoclaw`、`dsh`、`antigravity`、`gemini`。path key 分别为：Claude `projects_dir`；OpenCode `db`；Codex `state_dir`/`sessions_dir`；`mimocode` `db`（Xiaomi MiMo Desktop 与 MiMo Code CLI 共用同一库）；WorkBuddy `db`/`projects_dir`；ZCode `db`；AutoClaw `sessions_dir`；DSH `sessions_dir`；Antigravity `app_dir`/`cli_dir`/`ide_dir`（一个键覆盖 Antigravity App/CLI/IDE 三端）；`cli_dir` 还会自动纳入伴生目录（发现规则见[架构设计](architecture.zh-CN.md)）。Gemini CLI 使用 `data_dir`。
+
+Gemini CLI 默认关闭。用 `token-usage config set clients.gemini.enabled true` 启用，再用 `token-usage collect all --client gemini` 导入历史会话。默认扫描 `~/.gemini/tmp`。设置 `GEMINI_CLI_HOME` 后，默认路径改为 `$GEMINI_CLI_HOME/.gemini/tmp`，该目录不存在且 `$GEMINI_CLI_HOME/tmp` 存在时使用后者。显式指定非默认的 `clients.gemini.paths.data_dir` 优先。
 
 Claude 的 `projects_dir` 仍是唯一配置根（语义不变）；在此基础上采集器自动扫描 CC Switch 的各账号会话目录（`~/.cc-switch/claude-accounts/*/config/projects`，CC Switch 4.0.21+ 多账号「Open Terminal」的会话写在彼处）——无需配置，目录不存在时静默跳过。daemon 的 watcher 同样监视账号根，账号会话在运行期即有增量采集。其他手动迁移的 `CLAUDE_CONFIG_DIR` 位置不在覆盖范围。
 
@@ -627,7 +629,7 @@ autostart 只表达「下次登录/重启是否自动启动」，与当前 daemo
 1. 等待 analyzer 所有 monitor 就绪（ready barrier）；ctx 取消则不写 state、不 catch-up。
 2. 写 ready state（`monitor_ready=true, catch_up=pending`）。
 3. 写 running state（`catch_up=running`）；写入失败时记录日志并继续，不停止 daemon。
-4. 顺序 Submit catch-up 请求：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 走增量 cursor；claude/workbuddy/autoclaw/dsh/antigravity 无日期扫现存 JSONL；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。
+4. 顺序 Submit catch-up 请求：按已启用 client 名升序，每个 client 先发 client-source 请求（opencode/zcode/mimocode 走增量 cursor；claude/workbuddy/autoclaw/dsh/antigravity/gemini 无日期扫描现存会话；codex 先 state 增量再 rollout 全扫），再发该 client 的 router 增量请求（若配置）。
 5. 写 final state：0 失败 = `succeeded`，否则 = `failed` + 准确失败数。
 
 catch-up 经 analyzer 的串行化锁 Submit（与实时触发同一路径，保证顺序与互斥）。因此只要 daemon 成功启动并完成 catch-up，daemon stop→collect→daemon start 之间产生的增量数据会被补采，不会因「监听未就绪」而遗漏。catch-up 部分失败会在 `daemon status` 与 `errors` 中体现。

@@ -80,7 +80,7 @@ func newStartupCoordinator(cfg *config.Config, submit SubmitFunc, writeState sta
 //
 // 请求矩阵：
 //   - opencode、zcode、mimocode：Incremental=true，从持久化 SQLite cursor 继续。
-//   - claude、workbuddy、autoclaw、antigravity：无日期扫描现存 JSONL（Incremental=false，
+//   - claude、workbuddy、autoclaw、dsh、antigravity、gemini：无日期扫描现存会话（Incremental=false，
 //     Dates 空，ScanExistingJSONL=true——现存 JSONL 全扫的显式合同，与 codex rollout 全扫同语义）。
 //   - codex：两个串行请求——先 Incremental=true 推进 state cursor，再 ScanExistingJSONL=true
 //     无日期全扫 rollout JSONL。
@@ -90,7 +90,7 @@ func catchUpRequestsFor(client string) []collector.CollectRequest {
 	switch client {
 	case "opencode", "zcode", "mimocode":
 		return []collector.CollectRequest{{Source: collector.CollectSourceClient, Incremental: true}}
-	case "claude", "workbuddy", "autoclaw", "dsh", "antigravity":
+	case "claude", "workbuddy", "autoclaw", "dsh", "antigravity", "gemini":
 		// 无日期扫描现存 JSONL：Dates 空、Incremental=false、ChangedFile 空。
 		// ScanExistingJSONL 使「catch-up 全扫」成为显式合同而非 Source 字段的巧合差异。
 		return []collector.CollectRequest{{Source: collector.CollectSourceClient, ScanExistingJSONL: true}}

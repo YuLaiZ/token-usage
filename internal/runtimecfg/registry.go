@@ -2,6 +2,7 @@ package runtimecfg
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/YuLaiZ/token-usage/internal/config"
@@ -20,7 +21,7 @@ var registry = struct {
 	clientPaths map[string][]string
 	routerPaths map[string][]string
 }{
-	clients:   []string{"claude", "codex", "opencode", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity"},
+	clients:   []string{"claude", "codex", "opencode", "workbuddy", "zcode", "autoclaw", "mimocode", "dsh", "antigravity", "gemini"},
 	routers:   []string{"cc_switch"},
 	logLevels: []string{"default", "info", "debug", "warn", "error"},
 	clientPaths: map[string][]string{
@@ -33,6 +34,7 @@ var registry = struct {
 		"mimocode":    {"db"},
 		"dsh":         {"sessions_dir"},
 		"antigravity": {"app_dir", "cli_dir", "ide_dir"},
+		"gemini":      {"data_dir"},
 	},
 	routerPaths: map[string][]string{
 		"cc_switch": {"db_path"},
@@ -203,6 +205,8 @@ func (standardDefaultPaths) ApplyDefaults(cfg *config.Config, home, goos string)
 			if c.Paths["sessions_dir"] == "" {
 				c.Paths["sessions_dir"] = defaultDSHSessionsDir(home)
 			}
+		case "gemini":
+			c.Paths["data_dir"] = config.ResolveGeminiDataDir(c.Paths["data_dir"], home, os.Getenv("GEMINI_CLI_HOME"))
 		case "antigravity":
 			if c.Paths["app_dir"] == "" {
 				c.Paths["app_dir"] = defaultAntigravityAppDir(home)

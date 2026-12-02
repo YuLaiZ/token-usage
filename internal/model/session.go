@@ -28,6 +28,7 @@ const (
 	ClientAntigravityApp = "Antigravity App"
 	ClientAntigravityCLI = "Antigravity CLI"
 	ClientAntigravityIDE = "Antigravity IDE"
+	ClientGeminiCLI      = "Gemini CLI"
 )
 
 // LegacyClientXiaomiMiMoCode 是 v0.1.10 及之前版本写入 messages/sessions 的
@@ -83,6 +84,7 @@ const (
 	RawClientAntigravityApp = "antigravity_app"
 	RawClientAntigravityCLI = "antigravity_cli"
 	RawClientAntigravityIDE = "antigravity_ide"
+	RawClientGeminiCLI      = "gemini_cli"
 )
 
 var RawClientToClient = map[string]string{
@@ -98,6 +100,7 @@ var RawClientToClient = map[string]string{
 	RawClientAntigravityApp: ClientAntigravityApp,
 	RawClientAntigravityCLI: ClientAntigravityCLI,
 	RawClientAntigravityIDE: ClientAntigravityIDE,
+	RawClientGeminiCLI:      ClientGeminiCLI,
 }
 
 // ClientToDisplayNames 配置 key（cfg.Clients map key，如 "claude"）→ 显示名列表的映射。
@@ -129,6 +132,7 @@ var ClientToDisplayNames = map[string][]string{
 	// antigravity 一个 key 覆盖 App/CLI/IDE 三端；会话按所属数据根目录
 	// （app_dir/cli_dir/ide_dir）归属对应正式 client 落库。
 	"antigravity": {ClientAntigravityApp, ClientAntigravityCLI, ClientAntigravityIDE},
+	"gemini":      {ClientGeminiCLI},
 }
 
 type Message struct {
