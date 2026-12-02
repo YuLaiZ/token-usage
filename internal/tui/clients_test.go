@@ -413,3 +413,49 @@ func TestGeminiClientCanBeEnabledInExistingConfig(t *testing.T) {
 		t.Fatalf("Gemini CLI 草稿 = %+v", c)
 	}
 }
+
+func TestAntigravityClientCanBeEnabledInExistingConfig(t *testing.T) {
+	edit := &config.Config{Clients: nil}
+	display := &config.Config{Clients: map[string]config.Client{
+		"antigravity": {Paths: map[string]string{
+			"app_dir": "/fixture/.gemini/antigravity",
+			"cli_dir": "/fixture/.gemini/antigravity-cli",
+			"ide_dir": "/fixture/.gemini/antigravity-ide",
+		}},
+	}}
+	a := newAppForTest(edit, display, nil)
+	list := newClientsPage(a)
+	if !contains(list.View(), "antigravity") {
+		t.Fatal("客户端列表缺少 Antigravity")
+	}
+	detail := newClientDetailPage(a, "antigravity")
+	if len(detail.fields) != 3 ||
+		detail.fields[0].key != "app_dir" || detail.fields[0].input.Placeholder != "/fixture/.gemini/antigravity" ||
+		detail.fields[1].key != "cli_dir" || detail.fields[1].input.Placeholder != "/fixture/.gemini/antigravity-cli" ||
+		detail.fields[2].key != "ide_dir" || detail.fields[2].input.Placeholder != "/fixture/.gemini/antigravity-ide" {
+		t.Fatalf("Antigravity 详情字段 = %+v", detail.fields)
+	}
+	if err := detail.commit(); err != nil || a.dirty() {
+		t.Fatalf("只查看详情应保留用户配置，err=%v 草稿=%+v", err, a.draft)
+	}
+	detail.toggle = detail.toggle.Update(tea.KeyMsg{Type: tea.KeySpace})
+	detail.fields[0].input.SetValue("/fixture/custom-app")
+	if err := detail.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.draft.Clients["antigravity"]; !c.Enabled || c.Paths["app_dir"] != "/fixture/custom-app" || c.Router != "" {
+		t.Fatalf("Antigravity 草稿 = %+v", c)
+	}
+
+	// 列表页空格切换在 draft.Clients 为 nil 时也应安全启用，再次切换应还原为未修改。
+	a2 := newAppForTest(&config.Config{Clients: nil}, display, nil)
+	list2 := newClientsPage(a2)
+	list2.handleSpace()
+	if !a2.draft.Clients["antigravity"].Enabled {
+		t.Fatalf("列表页空格应启用 Antigravity, got %+v", a2.draft.Clients)
+	}
+	list2.handleSpace()
+	if _, exists := a2.draft.Clients["antigravity"]; exists || a2.dirty() {
+		t.Fatalf("再次空格应还原缺项且不 dirty, got Clients=%+v dirty=%v", a2.draft.Clients, a2.dirty())
+	}
+}

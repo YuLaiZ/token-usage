@@ -345,3 +345,162 @@ func TestQuitConfirm_VOpensQueryParent_QStillConfirmsWhenDirty(t *testing.T) {
 		t.Fatal("dirty 时 q 应进入退出确认层")
 	}
 }
+
+// 详情页中直接按 Ctrl+C → s 保存并退出，应先提交当前详情页未按 Esc 的路径编辑。
+func TestQuitConfirm_CtrlCInClientDetailCommitsBeforeSave(t *testing.T) {
+	f := &fakeApply{
+		results: []fakeApplyResult{{
+			result: configapp.ApplyConfigResult{ConfigApplied: true, NewRevision: []byte("rev-1")},
+		}},
+	}
+	draft := &config.Config{DataDir: "/x"}
+	display := &config.Config{
+		DataDir: "/x",
+		Clients: map[string]config.Client{
+			"antigravity": {Paths: map[string]string{
+				"app_dir": "/default/app",
+				"cli_dir": "/default/cli",
+				"ide_dir": "/default/ide",
+			}},
+		},
+	}
+	a := newApplyAppForTest(draft, []byte("rev-0"), f)
+	a.display = display
+	list := newClientsPage(a)
+	a.push(list)
+	list.handleSpace() // 启用 antigravity
+	detail := newClientDetailPage(a, "antigravity")
+	a.push(detail)
+	detail.fields[0].input.SetValue("/custom/app")
+
+	// 未按 Esc，直接 Ctrl+C → 进确认层 → s 保存并退出。
+	a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !a.confirmQuit {
+		t.Fatal("详情页修改后按 Ctrl+C 应进入确认层")
+	}
+	_, cmd := a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	if cmd == nil {
+		t.Fatal("按 s 应返回保存 Cmd")
+	}
+	msg := cmd()
+	_, quitCmd := a.Update(msg)
+	if !isQuitCmd(quitCmd) {
+		t.Fatal("保存成功后应返回 tea.Quit")
+	}
+	if len(f.calls) != 1 {
+		t.Fatalf("apply 应调用 1 次，got %d", len(f.calls))
+	}
+	got := f.calls[0].currentUser.Clients["antigravity"]
+	if !got.Enabled || got.Paths["app_dir"] != "/custom/app" {
+		t.Fatalf("保存的草稿应同时包含启用开关与刚填路径，got %+v", got)
+	}
+}
+
+// 此前 clean 的草稿在详情页改了路径后直接按 Ctrl+C，应进入确认层；按 d 放弃退出不写盘。
+func TestQuitConfirm_CtrlCInClientDetailDiscardDoesNotSave(t *testing.T) {
+	f := &fakeApply{}
+	draft := &config.Config{DataDir: "/x"}
+	display := &config.Config{
+		DataDir: "/x",
+		Clients: map[string]config.Client{
+			"gemini": {Paths: map[string]string{"data_dir": "/default/gemini"}},
+		},
+	}
+	a := newApplyAppForTest(draft, []byte("rev-0"), f)
+	a.display = display
+	detail := newClientDetailPage(a, "gemini")
+	a.push(detail)
+	detail.fields[0].input.SetValue("/custom/gemini")
+
+	a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !a.confirmQuit {
+		t.Fatal("详情页有未提交路径改动时按 Ctrl+C 应进入确认层")
+	}
+	_, quitCmd := a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if !isQuitCmd(quitCmd) {
+		t.Fatal("按 d 应返回 tea.Quit")
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("放弃退出不应调用 apply，got %d", len(f.calls))
+	}
+}
+
+// 编辑页存在非法输入时直接按 Ctrl+C：进确认层，按 s 拦截保存并留在编辑页，按 d 仍可放弃退出。
+func TestQuitConfirm_CtrlCInDaemonPageInvalidInputBlocksSave(t *testing.T) {
+	f := &fakeApply{}
+	draft := &config.Config{DataDir: "/x"}
+	a := newApplyAppForTest(draft, []byte("rev-0"), f)
+	a.display = cloneConfig(draft)
+	dp := newDaemonPage(a)
+	a.push(dp)
+	dp.input.SetValue("abc")
+
+	a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !a.confirmQuit {
+		t.Fatal("非法输入时按 Ctrl+C 应进入确认层")
+	}
+	_, cmd := a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	if cmd != nil {
+		t.Fatal("校验失败时按 s 不应触发保存或退出")
+	}
+	if a.confirmQuit {
+		t.Error("校验失败后应退出确认层回到编辑页")
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("校验失败不应调用 apply，got %d", len(f.calls))
+	}
+	if a.statusMsg == "" {
+		t.Error("校验失败应写入 statusMsg")
+	}
+
+	// 再次 Ctrl+C 后按 d 仍可放弃退出。
+	a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !a.confirmQuit {
+		t.Fatal("再次按 Ctrl+C 应进入确认层")
+	}
+	_, quitCmd := a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if !isQuitCmd(quitCmd) {
+		t.Fatal("非法输入场景按 d 仍应允许放弃退出")
+	}
+}
+
+// 非基线客户端在详情页改路径 → Ctrl+C → Esc 返回编辑 → 清空路径 → 再按 Ctrl+C 应直接 clean 退出、不留假 dirty。
+func TestQuitConfirm_CtrlCInClientDetailRevertRestoresClean(t *testing.T) {
+	f := &fakeApply{}
+	draft := &config.Config{DataDir: "/x"}
+	display := &config.Config{
+		DataDir: "/x",
+		Clients: map[string]config.Client{
+			"antigravity": {Paths: map[string]string{
+				"app_dir": "/default/app",
+				"cli_dir": "/default/cli",
+				"ide_dir": "/default/ide",
+			}},
+		},
+	}
+	a := newApplyAppForTest(draft, []byte("rev-0"), f)
+	a.display = display
+	detail := newClientDetailPage(a, "antigravity")
+	a.push(detail)
+	detail.fields[0].input.SetValue("/custom/app")
+
+	// 第一次 Ctrl+C 提交并进确认层，按 Esc 返回编辑。
+	a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !a.confirmQuit {
+		t.Fatal("修改路径后按 Ctrl+C 应进入确认层")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if a.confirmQuit {
+		t.Fatal("按 Esc 应关闭确认层返回编辑")
+	}
+
+	// 清空路径还原为零值，再按 Ctrl+C 应恢复 clean 并直接退出。
+	detail.fields[0].input.SetValue("")
+	_, quitCmd := a.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if a.confirmQuit || !isQuitCmd(quitCmd) {
+		t.Fatalf("还原为空后按 Ctrl+C 应直接 clean 退出，confirmQuit=%v quit=%v", a.confirmQuit, isQuitCmd(quitCmd))
+	}
+	if a.draft.Clients != nil || a.dirty() {
+		t.Fatalf("还原后草稿应恢复 nil 且不 dirty，Clients=%+v dirty=%v", a.draft.Clients, a.dirty())
+	}
+}

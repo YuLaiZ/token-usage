@@ -152,11 +152,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
+// commitTopPage 将当前栈顶编辑页的表单输入写回 draft；非编辑页返回 nil。
+func (a *App) commitTopPage() error {
+	if len(a.stack) == 0 {
+		return nil
+	}
+	if cp, ok := a.stack[len(a.stack)-1].(committer); ok {
+		return cp.commit()
+	}
+	return nil
+}
+
 // handleExitKey 处理退出键(q / esc / ctrl+c)的 dirty 确认分流。
-// saving=true → 提示保存进行中,不退出。dirty → 进确认层。clean → tea.Quit。
+// saving=true → 提示保存进行中,不退出。先尝试提交当前编辑页输入；校验失败或 dirty → 进确认层。clean → tea.Quit。
 func (a *App) handleExitKey(m tea.KeyMsg) tea.Cmd {
 	if a.saving {
 		a.statusMsg = ui.Bi("Save in progress, please wait", "保存进行中,请稍候")
+		return nil
+	}
+	if err := a.commitTopPage(); err != nil {
+		a.confirmQuit = true
 		return nil
 	}
 	if a.dirty() {
@@ -168,7 +183,7 @@ func (a *App) handleExitKey(m tea.KeyMsg) tea.Cmd {
 
 // handleConfirmQuitKey 处理确认层按键:
 //   - d: 放弃并退出 → tea.Quit(不保存)。saving=true 时阻止(保存进行中不得退出)。
-//   - s: 保存并退出 → 设 quitAfterSave=true 并启动 save();不立刻 Quit。
+//   - s: 保存并退出 → 先提交当前编辑页；通过则设 quitAfterSave=true 并启动 save()，不立刻 Quit。
 //   - esc / 其他: 返回编辑 → 清 confirmQuit,留编辑器。
 func (a *App) handleConfirmQuitKey(m tea.KeyMsg) tea.Cmd {
 	switch m.String() {
@@ -183,7 +198,14 @@ func (a *App) handleConfirmQuitKey(m tea.KeyMsg) tea.Cmd {
 		a.quitAfterSave = false
 		return tea.Quit
 	case "s":
-		// 保存并退出:设 quitAfterSave, 退出确认层, 启动保存(完成时由 handleSaveMsg 决定是否 Quit)。
+		// 保存并退出:先提交栈顶编辑页，校验失败则留在编辑页展示原因、不触发写盘。
+		if err := a.commitTopPage(); err != nil {
+			a.confirmQuit = false
+			a.quitAfterSave = false
+			a.statusMsg = ui.Bi("Save failed", "保存失败") + ": " + err.Error()
+			return nil
+		}
+		// 设 quitAfterSave, 退出确认层, 启动保存(完成时由 handleSaveMsg 决定是否 Quit)。
 		// saving=true 时 save() 返回 saveSkippedMsg(串行化),quitAfterSave 已置位待当前保存完成。
 		a.confirmQuit = false
 		a.quitAfterSave = true

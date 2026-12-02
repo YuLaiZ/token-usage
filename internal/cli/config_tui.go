@@ -119,11 +119,25 @@ func loadTUIConfigState(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%s: %w", ui.Bi("failed to load runtime config", "加载运行时配置失败"), err)
 	}
-	// 旧配置可能没有 Gemini CLI。补显示层，让详情页可启用新客户端而不改用户层。
-	if _, exists := display.Clients["gemini"]; !exists {
-		display.Clients["gemini"] = config.Client{Paths: map[string]string{
-			"data_dir": config.ResolveGeminiDataDir("", env.Home, os.Getenv("GEMINI_CLI_HOME")),
-		}}
+	// 旧配置可能缺少 Antigravity 或 Gemini CLI。补显示层，让详情页可启用新客户端而不改用户层。
+	missing := &config.Config{Clients: map[string]config.Client{}}
+	for _, name := range []string{"antigravity", "gemini"} {
+		if _, exists := display.Clients[name]; !exists {
+			missing.Clients[name] = config.Client{}
+		}
+	}
+	if len(missing.Clients) > 0 {
+		if env.DefaultPaths != nil {
+			if err := env.DefaultPaths.ApplyDefaults(missing, env.Home, env.GOOS); err != nil {
+				return nil, nil, nil, fmt.Errorf("%s: %w", ui.Bi("failed to load runtime config", "加载运行时配置失败"), err)
+			}
+		}
+		if display.Clients == nil {
+			display.Clients = map[string]config.Client{}
+		}
+		for name, c := range missing.Clients {
+			display.Clients[name] = c
+		}
 	}
 	return snap.Config, display, configapp.Revision(snap.Raw), nil
 }

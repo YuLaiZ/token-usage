@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/YuLaiZ/token-usage/internal/config"
 	"github.com/YuLaiZ/token-usage/internal/runtimecfg"
 	"github.com/YuLaiZ/token-usage/internal/ui"
 )
@@ -76,8 +77,21 @@ func (p *clientsPage) handleSpace() {
 		return
 	}
 	name := p.names[p.cursor]
-	c := p.app.draft.Clients[name]
+	c, existed := p.app.draft.Clients[name]
 	c.Enabled = !c.Enabled
+	_, inBaseline := p.app.diskBaseline.Clients[name]
+	if !c.Enabled && !inBaseline && c.Router == "" && len(c.Paths) == 0 {
+		if existed {
+			delete(p.app.draft.Clients, name)
+			if p.app.diskBaseline.Clients == nil && len(p.app.draft.Clients) == 0 {
+				p.app.draft.Clients = nil
+			}
+		}
+		return
+	}
+	if p.app.draft.Clients == nil {
+		p.app.draft.Clients = map[string]config.Client{}
+	}
 	p.app.draft.Clients[name] = c
 }
 
@@ -323,7 +337,20 @@ func (p *clientDetailPage) commit() error {
 			delete(c.Paths, f.key) // 用户清空已有值:仅当 Paths 非 nil 时删
 		}
 	}
+	_, inBaseline := p.app.diskBaseline.Clients[p.name]
+	if !inBaseline && !c.Enabled && c.Router == "" && len(c.Paths) == 0 {
+		if existed {
+			delete(p.app.draft.Clients, p.name)
+			if p.app.diskBaseline.Clients == nil && len(p.app.draft.Clients) == 0 {
+				p.app.draft.Clients = nil
+			}
+		}
+		return nil
+	}
 	if existed || c.Enabled || c.Router != "" || len(c.Paths) > 0 {
+		if p.app.draft.Clients == nil {
+			p.app.draft.Clients = map[string]config.Client{}
+		}
 		p.app.draft.Clients[p.name] = c
 	}
 	return nil

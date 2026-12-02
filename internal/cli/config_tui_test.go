@@ -125,6 +125,15 @@ func TestLoadTUIConfigState_DerivesDraftDisplayAndRevisionFromOneSnapshot(t *tes
 	if display.DataDir != filepath.Join(home, "data") || display.Daemon.PollInterval != 15 {
 		t.Errorf("display 应从同一 snapshot 解析有效值，got %+v", display)
 	}
+	if _, exists := draft.Clients["antigravity"]; exists {
+		t.Fatal("TUI 应保留旧配置的用户层（不含 antigravity）")
+	}
+	if got := display.Clients["antigravity"]; got.Enabled ||
+		got.Paths["app_dir"] != filepath.Join(home, ".gemini", "antigravity") ||
+		got.Paths["cli_dir"] != filepath.Join(home, ".gemini", "antigravity-cli") ||
+		got.Paths["ide_dir"] != filepath.Join(home, ".gemini", "antigravity-ide") {
+		t.Fatalf("TUI Antigravity 默认显示 = %+v", got)
+	}
 	if _, exists := draft.Clients["gemini"]; exists {
 		t.Fatal("TUI 应保留旧配置的用户层")
 	}
