@@ -63,7 +63,7 @@
 | ZCode | SQLite | `~/.zcode/cli/db/db.sqlite` |
 | Zhipu-AutoClaw | JSONL (full scan by file) | `~/.openclaw-autoclaw/agents` |
 | MiMo Code + MiMo Desktop (one shared database) | SQLite; sessions are attributed per product via `session.version` (strict `desktop-<hash>` → MiMo Desktop, everything else → MiMo Code) | `~/.local/share/mimocode/mimocode.db` |
-| DeepSeek Harness (DSH) | JSONL with concatenated zstd frames (full scan by file); the session header carries cwd/parentSession/isSeeded, assistant records carry four-bucket usage | `~/.dsh/sessions` |
+| DeepSeek Harness (DSH) | JSONL with concatenated zstd frames (full scan by file); the session header carries cwd/parentSession/isSeeded, assistant records carry four-bucket usage; `plugin:*` records with complete usage are also read (routing is used for attribution when present; plugin usage written into session logs is merged into the DSH total) | `~/.dsh/sessions` |
 | Antigravity App / CLI / IDE | JSONL transcript (periodic full scan by file) + companion native SQLite databases (exact model and duration) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide` |
 | Gemini CLI | Whole-file JSON or append-only JSONL, with cached parsing for unchanged session files | `~/.gemini/tmp` |
 

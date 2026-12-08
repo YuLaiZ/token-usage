@@ -17,6 +17,19 @@ func dshTestEvent(t *testing.T, typ string, seq, time int64, data string) dshEve
 	return event
 }
 
+// dshTestPluginEvent 与 dshTestEvent 相同,但外层写 "ignorable":true,
+// 对应 DSH 插件记录的真实形态。
+func dshTestPluginEvent(t *testing.T, typ string, seq, time int64, data string) dshEvent {
+	t.Helper()
+	raw := fmt.Sprintf(`{"type":%q,"seq":%d,"time":%d,"ignorable":true,"data":%s}`, typ, seq, time, data)
+	var event dshEvent
+	if err := json.Unmarshal([]byte(raw), &event); err != nil {
+		t.Fatalf("decode test plugin event: %v", err)
+	}
+	event.Raw = []byte(raw)
+	return event
+}
+
 func dshTestDecoded(events ...dshEvent) *dshDecoded {
 	return &dshDecoded{
 		Header:         dshHeader{ID: "session-s", Cwd: "/tmp/p"},

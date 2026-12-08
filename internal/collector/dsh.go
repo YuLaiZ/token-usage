@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/YuLaiZ/token-usage/internal/config"
 	"github.com/YuLaiZ/token-usage/internal/fsident"
@@ -17,16 +18,38 @@ import (
 // DSHCollector 采集 DeepSeek Harness（DSH）的会话日志。
 //
 // 数据源是 ~/.dsh/sessions：每个会话一份只追加的 JSONL（默认 zstd 拼接帧），
-// 首行 header 带 id/cwd/parentSession/isSeeded，逐条 assistant/message 自带
-// provider/model 与四桶 token。采集器只读，不依赖网络、密钥或 DSH 运行。
+// 首行 header 带 id/cwd/parentSession/isSeeded。主对话用量来自
+// assistant/message 与 assistant/attempt（自带 provider/model 与四桶 token）；
+// ignorable 的 plugin:* 记录自带独立调用的用量，逐条计一行。
+// token 数据不完整、归属路由完全缺失的插件记录照常处理并输出告警：
+// 同一（记录类型,原因）的 Warn 每进程只出一次；与主对话样本相同的
+// 插件记录判为副本，不重复计入、只逐条出 Debug。采集器只读，
+// 不依赖网络、密钥或 DSH 运行。
 type DSHCollector struct {
 	cfg   *config.Config
 	cache *dshCache
+	// pluginAlertMu 保护 pluginAlerts：与 cache 一样是进程内共享状态，
+	// 必须经得起并发调用与 -race 检测。
+	pluginAlertMu sync.Mutex
+	pluginAlerts  map[dshPluginAlertKey]struct{}
+}
+
+// dshPluginAlertKey 是插件告警的去重键：同一（记录类型,原因）只在
+// 采集器实例的生命周期内 Warn 一次——守护进程周期重扫会让活跃会话
+// 反复重解析，不去重会每个轮次刷屏；按原因细分是为了让同一插件类型
+// 的不同问题互不吞掉。
+type dshPluginAlertKey struct {
+	recordType string
+	reason     dshPluginNoteReason
 }
 
 // NewDSHCollector 基于全局配置构造采集器。
 func NewDSHCollector(cfg *config.Config) *DSHCollector {
-	return &DSHCollector{cfg: cfg, cache: newDSHCache()}
+	return &DSHCollector{
+		cfg:          cfg,
+		cache:        newDSHCache(),
+		pluginAlerts: make(map[dshPluginAlertKey]struct{}),
+	}
 }
 
 // Name 返回配置 key，engine 用它匹配 [clients.dsh] 与 router 配置。
@@ -123,6 +146,7 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 			continue
 		}
 		parsed := buildDSHResult(decoded)
+		c.reportDSHPluginNotes(logger, parsed.PluginNotes)
 		if duplicate, err := dshCheckDuplicate(seen, candidate.Path, parsed.Sessions); err != nil {
 			errs = append(errs, err)
 			continue
@@ -147,6 +171,32 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 		result.PartialErr = errors.Join(errs...)
 	}
 	return result, nil
+}
+
+// reportDSHPluginNotes 输出归约带回的插件告警：Warn 按（记录类型,原因）
+// 在采集器实例内去重，同一告警跨会话、跨采集轮次只出一次；
+// 副本判定是逐条 Debug，不去重。缓存命中不重解析，也就不再产生告警。
+func (c *DSHCollector) reportDSHPluginNotes(logger *slog.Logger, notes []dshPluginNote) {
+	for _, note := range notes {
+		if note.Reason == dshPluginNoteDuplicate {
+			logger.Debug("dsh plugin record duplicates a main-conversation sample",
+				"record_type", note.Type, "reason", string(note.Reason))
+			continue
+		}
+		key := dshPluginAlertKey{recordType: note.Type, reason: note.Reason}
+		c.pluginAlertMu.Lock()
+		first := false
+		if _, seen := c.pluginAlerts[key]; !seen {
+			c.pluginAlerts[key] = struct{}{}
+			first = true
+		}
+		c.pluginAlertMu.Unlock()
+		if !first {
+			continue
+		}
+		logger.Warn("dsh plugin usage anomaly",
+			"record_type", note.Type, "reason", string(note.Reason), "count", note.Count)
+	}
 }
 
 // sessionsRoot 从 [clients.dsh].paths.sessions_dir 解析会话根；未配置时返回空。

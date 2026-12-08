@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -32,6 +33,8 @@ type dshEvent struct {
 	Seq  int64           `json:"seq"`
 	Time int64           `json:"time"`
 	Data json.RawMessage `json:"data"`
+	// Ignorable 是外层 ignorable 标记;插件记录用它区分真实记录与可忽略记录。
+	Ignorable bool `json:"ignorable"`
 	// Raw 保留整行，供 header 等「没有 data 字段」的事件使用。
 	Raw json.RawMessage `json:"-"`
 }
@@ -200,12 +203,13 @@ func computeDSHCut(events []dshEvent, isSeeded bool) (int64, bool) {
 	return cut, false
 }
 
-// countDSHUsageEvents 统计可能产出用量的槽：成功 message 与失败 attempt。
-// 只有 attempt、没有最终 message 的会话同样要入库。
+// countDSHUsageEvents 统计可能产出用量的槽:成功 message、失败 attempt 与 plugin: 开头的插件用量记录。
+// 只有 attempt、没有最终 message 的会话同样要入库;只有插件记录带用量的会话也不能在入口被跳过。
 func countDSHUsageEvents(events []dshEvent) int {
 	count := 0
 	for _, event := range events {
-		if event.Type == "assistant/message" || event.Type == "assistant/attempt" {
+		if event.Type == "assistant/message" || event.Type == "assistant/attempt" ||
+			strings.HasPrefix(event.Type, "plugin:") {
 			count++
 		}
 	}
