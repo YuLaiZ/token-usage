@@ -63,6 +63,10 @@ const (
 	SyncSourceOpenCodeMessage = "opencode_message"
 	SyncSourceOpenCodeEvent   = "opencode_event"
 	SyncSourceCodexState      = "codex_state"
+	// SyncSourceCodexStateDBs 持久化「已被增量采集覆盖过的 Codex 状态库路径集合」：
+	// cursor_value 恒为 0，cursor_id 存排序后的 JSON 路径数组（"[]" 表示已持久化
+	// 的空集合，空字符串表示尚未记录）。集合之外的库被视为新发现并全量补扫一次。
+	SyncSourceCodexStateDBs   = "codex_state_dbs"
 	SyncSourceCCSwitchRouter  = "ccswitch_router"
 	SyncSourceMimoCodeMessage = "mimocode_message"
 )

@@ -442,7 +442,7 @@ enabled = true
 
 [clients.codex]
 enabled = true
-# paths.state_dir = "~/.codex"  # Example dotted-key override
+# paths.state_dir = "~/.codex"  # Codex state root; discovers state_*.sqlite in this directory and the sqlite/ subdirectory. Example dotted-key override
 
 [clients.workbuddy]
 enabled = true

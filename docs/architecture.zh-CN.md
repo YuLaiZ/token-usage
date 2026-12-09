@@ -442,7 +442,7 @@ enabled = true
 
 [clients.codex]
 enabled = true
-# paths.state_dir = "~/.codex"  # dotted key 覆盖默认示例
+# paths.state_dir = "~/.codex"  # Codex 状态根目录；同时发现根目录与 sqlite/ 子目录下的 state_*.sqlite。dotted key 覆盖默认示例
 
 [clients.workbuddy]
 enabled = true

@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,9 +29,9 @@ func TestFindStateDBs_MultipleFiles(t *testing.T) {
 	os.WriteFile(filepath.Join(tmpDir, "logs_2.sqlite"), []byte("fake"), 0644)
 	os.WriteFile(filepath.Join(tmpDir, "goals_1.sqlite"), []byte("fake"), 0644)
 
-	dbs, err := findStateDBs(tmpDir)
+	dbs, err := FindCodexStateDBs(tmpDir)
 	if err != nil {
-		t.Fatalf("findStateDBs failed: %v", err)
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
 	}
 
 	if len(dbs) != 3 {
@@ -40,9 +42,9 @@ func TestFindStateDBs_MultipleFiles(t *testing.T) {
 func TestFindStateDBs_NoFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	dbs, err := findStateDBs(tmpDir)
+	dbs, err := FindCodexStateDBs(tmpDir)
 	if err != nil {
-		t.Fatalf("findStateDBs failed: %v", err)
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
 	}
 
 	if len(dbs) != 0 {
@@ -51,7 +53,7 @@ func TestFindStateDBs_NoFiles(t *testing.T) {
 }
 
 func TestFindStateDBs_NonexistentDir(t *testing.T) {
-	_, err := findStateDBs("/nonexistent/path")
+	_, err := FindCodexStateDBs("/nonexistent/path")
 	if err == nil {
 		t.Error("expected error for nonexistent directory")
 	}
@@ -61,13 +63,496 @@ func TestFindStateDBs_SingleFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	os.WriteFile(filepath.Join(tmpDir, "state_5.sqlite"), []byte("fake"), 0644)
 
-	dbs, err := findStateDBs(tmpDir)
+	dbs, err := FindCodexStateDBs(tmpDir)
 	if err != nil {
-		t.Fatalf("findStateDBs failed: %v", err)
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
 	}
 	if len(dbs) != 1 {
 		t.Errorf("expected 1 state DB, got %d", len(dbs))
 	}
+}
+
+// 只有固定子目录 sqlite/ 下有状态库时同样被发现，路径指向子目录库。
+func TestFindCodexStateDBs_SqliteSubdirOnly(t *testing.T) {
+	tmp := t.TempDir()
+	sqliteDir := filepath.Join(tmp, "sqlite")
+	os.MkdirAll(sqliteDir, 0755)
+	subDB := filepath.Join(sqliteDir, "state_5.sqlite")
+	os.WriteFile(subDB, []byte("fake"), 0644)
+
+	dbs, err := FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != subDB {
+		t.Errorf("Path = %q, want %q", dbs[0].Path, subDB)
+	}
+}
+
+// 根目录与 sqlite/ 子目录各一份库时都返回，且按库新鲜度降序排列。
+func TestFindCodexStateDBs_RootAndSqliteSubdirOrderByMtime(t *testing.T) {
+	tmp := t.TempDir()
+	sqliteDir := filepath.Join(tmp, "sqlite")
+	os.MkdirAll(sqliteDir, 0755)
+	rootDB := filepath.Join(tmp, "state_5.sqlite")
+	subDB := filepath.Join(sqliteDir, "state_5.sqlite")
+	os.WriteFile(rootDB, []byte("fake"), 0644)
+	os.WriteFile(subDB, []byte("fake"), 0644)
+
+	base := time.Now()
+	older := base.Add(-time.Hour)
+	newer := base.Add(time.Hour)
+	if err := os.Chtimes(subDB, newer, newer); err != nil {
+		t.Fatalf("Chtimes subdir DB: %v", err)
+	}
+	if err := os.Chtimes(rootDB, older, older); err != nil {
+		t.Fatalf("Chtimes root DB: %v", err)
+	}
+
+	dbs, err := FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 2 {
+		t.Fatalf("expected 2 state DBs, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != subDB || dbs[1].Path != rootDB {
+		t.Errorf("order = [%q, %q], want newer subdir DB [%q, %q]",
+			dbs[0].Path, dbs[1].Path, subDB, rootDB)
+	}
+
+	// 调换新鲜度：根目录库较新时排前。
+	if err := os.Chtimes(rootDB, newer, newer); err != nil {
+		t.Fatalf("Chtimes root DB: %v", err)
+	}
+	if err := os.Chtimes(subDB, older, older); err != nil {
+		t.Fatalf("Chtimes subdir DB: %v", err)
+	}
+	dbs, err = FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs after swap failed: %v", err)
+	}
+	if len(dbs) != 2 {
+		t.Fatalf("expected 2 state DBs after swap, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != rootDB || dbs[1].Path != subDB {
+		t.Errorf("order after swap = [%q, %q], want newer root DB [%q, %q]",
+			dbs[0].Path, dbs[1].Path, rootDB, subDB)
+	}
+}
+
+// sqlite/ 子目录下非 state_*.sqlite 的文件不纳入发现结果。
+func TestFindCodexStateDBs_SqliteSubdirUnrelatedFilesIgnored(t *testing.T) {
+	tmp := t.TempDir()
+	sqliteDir := filepath.Join(tmp, "sqlite")
+	os.MkdirAll(sqliteDir, 0755)
+	os.WriteFile(filepath.Join(sqliteDir, "codex.db"), []byte("fake"), 0644)
+	os.WriteFile(filepath.Join(sqliteDir, "goals_1.sqlite"), []byte("fake"), 0644)
+
+	dbs, err := FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 0 {
+		t.Errorf("expected 0 state DBs, got %d: %v", len(dbs), dbs)
+	}
+}
+
+// 显式配置的自定义状态根目录：只有根目录库时返回 1 条。
+func TestFindCodexStateDBs_CustomStateDirRootOnly(t *testing.T) {
+	tmp := t.TempDir()
+	custom := filepath.Join(tmp, "custom")
+	os.MkdirAll(custom, 0755)
+	customDB := filepath.Join(custom, "state_5.sqlite")
+	os.WriteFile(customDB, []byte("fake"), 0644)
+
+	dbs, err := FindCodexStateDBs(custom)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != customDB {
+		t.Errorf("Path = %q, want %q", dbs[0].Path, customDB)
+	}
+}
+
+// 自定义状态根目录的 sqlite/ 子目录中的有效库被发现，并参与增量采集产出消息。
+func TestFindCodexStateDBs_CustomStateDirSqliteSubdirCollected(t *testing.T) {
+	tmp := t.TempDir()
+	custom := filepath.Join(tmp, "custom")
+	sessionsDir := filepath.Join(tmp, "sessions")
+	os.MkdirAll(custom, 0755)
+	os.MkdirAll(sessionsDir, 0755)
+
+	// 根目录放一份空状态库，sqlite/ 子目录放含 thread 与对应 rollout 的有效库。
+	createStateDBWithThreads(t, custom, nil)
+	os.MkdirAll(filepath.Join(custom, "sqlite"), 0755)
+	rollout := filepath.Join(sessionsDir, "rollout-sub.jsonl")
+	writeRollout(t, rollout, "thread-sub", "gpt-5.4", "msg-sub")
+	createStateDBWithThreads(t, filepath.Join(custom, "sqlite"), []codexThread{
+		{ID: "thread-sub", RolloutPath: rollout, Cwd: "/tmp/c", Source: "cli", UpdatedAtMS: 1000},
+	})
+
+	dbs, err := FindCodexStateDBs(custom)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 2 {
+		t.Fatalf("expected 2 state DBs, got %d: %v", len(dbs), dbs)
+	}
+	gotPaths := map[string]bool{}
+	for _, db := range dbs {
+		gotPaths[db.Path] = true
+	}
+	if !gotPaths[filepath.Join(custom, "state_5.sqlite")] ||
+		!gotPaths[filepath.Join(custom, "sqlite", "state_5.sqlite")] {
+		t.Errorf("paths = %v, want root DB and sqlite/ subdir DB", dbs)
+	}
+
+	cfg := &config.Config{Clients: map[string]config.Client{
+		"codex": {Enabled: true, Paths: map[string]string{
+			"state_dir": custom, "sessions_dir": sessionsDir,
+		}},
+	}}
+	collector := NewCodexCollector(cfg)
+	result, err := collector.Collect(context.Background(), CollectRequest{
+		Incremental: true,
+		Cursors:     map[string]model.SyncCursor{SyncSourceCodexState: {}},
+	}, slog.Default())
+	if err != nil {
+		t.Fatalf("incremental Collect failed: %v", err)
+	}
+	if len(result.Messages) != 1 {
+		t.Fatalf("expected 1 message from sqlite/ subdir DB thread, got %d", len(result.Messages))
+	}
+	if result.Messages[0].SessionID != "thread-sub" {
+		t.Errorf("message SessionID = %q, want %q", result.Messages[0].SessionID, "thread-sub")
+	}
+}
+
+// 自定义状态根目录的 sqlite/ 子目录只含无关文件时不影响发现结果。
+func TestFindCodexStateDBs_CustomStateDirSqliteSubdirNoiseIgnored(t *testing.T) {
+	tmp := t.TempDir()
+	custom := filepath.Join(tmp, "custom")
+	sqliteDir := filepath.Join(custom, "sqlite")
+	os.MkdirAll(sqliteDir, 0755)
+	customDB := filepath.Join(custom, "state_5.sqlite")
+	os.WriteFile(customDB, []byte("fake"), 0644)
+	os.WriteFile(filepath.Join(sqliteDir, "codex.db"), []byte("fake"), 0644)
+	os.WriteFile(filepath.Join(sqliteDir, "goals_1.sqlite"), []byte("fake"), 0644)
+
+	dbs, err := FindCodexStateDBs(custom)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != customDB {
+		t.Errorf("Path = %q, want %q", dbs[0].Path, customDB)
+	}
+}
+
+// 发现只向下看固定子目录一层，不扫描状态根目录的父目录（否定结果配同夹具
+// 的正向断言，避免恒绿）。
+func TestFindCodexStateDBs_ParentDirNotScanned(t *testing.T) {
+	tmp := t.TempDir()
+	custom := filepath.Join(tmp, "custom")
+	os.MkdirAll(custom, 0755)
+	os.WriteFile(filepath.Join(tmp, "state_5.sqlite"), []byte("fake"), 0644)
+	customDB := filepath.Join(custom, "state_5.sqlite")
+	os.WriteFile(customDB, []byte("fake"), 0644)
+
+	dbs, err := FindCodexStateDBs(custom)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected only the state dir's own DB, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != customDB {
+		t.Errorf("Path = %q, want %q (parent dir must not be scanned)", dbs[0].Path, customDB)
+	}
+}
+
+// sqlite/ 位置是普通文件而非目录时静默跳过，根目录库照常发现。
+func TestFindCodexStateDBs_SqlitePathAsFileSkipped(t *testing.T) {
+	tmp := t.TempDir()
+	rootDB := filepath.Join(tmp, "state_5.sqlite")
+	os.WriteFile(rootDB, []byte("fake"), 0644)
+	os.WriteFile(filepath.Join(tmp, "sqlite"), []byte("not a directory"), 0644)
+
+	dbs, err := FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("expected silent skip of non-directory sqlite path, got error: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB, got %d: %v", len(dbs), dbs)
+	}
+	if dbs[0].Path != rootDB {
+		t.Errorf("Path = %q, want %q", dbs[0].Path, rootDB)
+	}
+}
+
+// 库新鲜度取主文件与同名 -wal 修改时间的较大者；无 -wal 时为主文件 mtime。
+func TestFindCodexStateDBs_WalMtimeUsed(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "state_5.sqlite")
+	os.WriteFile(dbPath, []byte("fake"), 0644)
+
+	base := time.Now()
+	mainT := base.Add(-2 * time.Hour)
+	if err := os.Chtimes(dbPath, mainT, mainT); err != nil {
+		t.Fatalf("Chtimes main DB: %v", err)
+	}
+
+	dbs, err := FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs without -wal failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB without -wal, got %d", len(dbs))
+	}
+	if dbs[0].Mtime.Unix() != mainT.Unix() {
+		t.Errorf("Mtime = %v, want main file mtime %v", dbs[0].Mtime, mainT)
+	}
+
+	walT := base.Add(-time.Hour)
+	if err := os.WriteFile(dbPath+"-wal", []byte("fake"), 0644); err != nil {
+		t.Fatalf("write -wal: %v", err)
+	}
+	if err := os.Chtimes(dbPath+"-wal", walT, walT); err != nil {
+		t.Fatalf("Chtimes -wal: %v", err)
+	}
+	dbs, err = FindCodexStateDBs(tmp)
+	if err != nil {
+		t.Fatalf("FindCodexStateDBs with -wal failed: %v", err)
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("expected 1 state DB with -wal, got %d", len(dbs))
+	}
+	if dbs[0].Mtime.Unix() != walT.Unix() {
+		t.Errorf("Mtime = %v, want newer -wal mtime %v", dbs[0].Mtime, walT)
+	}
+}
+
+// codexRealTempDir 返回解析掉祖先目录符号链接后的临时目录。macOS 的 TempDir
+// 位于 /var（指向 /private/var 的链接）之下，而库的真实路径会连祖先目录上的
+// 链接一起解析；断言「非链接文件的真实路径等于枚举路径」前须先规范化根目录。
+func codexRealTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
+// codexInjectReadDirFailure 让状态库发现的目录枚举只对 target 返回 injected
+// 错误，其余目录仍走 os.ReadDir；返回的函数提前恢复，测试结束时也会恢复。
+// 用于构造「目录存在但无法枚举」——权限错误在以 root 运行的容器里无法用
+// chmod 复现。
+func codexInjectReadDirFailure(t *testing.T, target string, injected error) func() {
+	t.Helper()
+	orig := codexReadDir
+	codexReadDir = func(dir string) ([]os.DirEntry, error) {
+		if filepath.Clean(dir) == filepath.Clean(target) {
+			return nil, injected
+		}
+		return os.ReadDir(dir)
+	}
+	restore := func() { codexReadDir = orig }
+	t.Cleanup(restore)
+	return restore
+}
+
+// 非链接文件的真实路径就是枚举到的路径本身：只有文件自身是符号链接时真实
+// 路径才与枚举路径不同。
+func TestDiscoverCodexStateDBs_RealPathEqualsPathWithoutSymlink(t *testing.T) {
+	stateDir := codexRealTempDir(t)
+	dbPath := filepath.Join(stateDir, "state_5.sqlite")
+	if err := os.WriteFile(dbPath, []byte("fake"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	discovery, err := DiscoverCodexStateDBs(stateDir)
+	if err != nil {
+		t.Fatalf("DiscoverCodexStateDBs failed: %v", err)
+	}
+	if discovery.IncompleteErr != nil {
+		t.Fatalf("discovery must be complete, got %v", discovery.IncompleteErr)
+	}
+	if len(discovery.DBs) != 1 {
+		t.Fatalf("expected 1 state DB, got %d: %v", len(discovery.DBs), discovery.DBs)
+	}
+	if discovery.DBs[0].Path != dbPath || discovery.DBs[0].RealPath != dbPath {
+		t.Errorf("Path/RealPath = %q/%q, want %q for both",
+			discovery.DBs[0].Path, discovery.DBs[0].RealPath, dbPath)
+	}
+}
+
+// 根目录的 state_5.sqlite 是指向 sqlite/state_5.sqlite 的符号链接：两层命中
+// 同一文件时只返回先枚举到的根目录链接一条，Path 保持链接路径、RealPath 指向
+// 子目录真实文件；库新鲜度取真实文件与其 -wal 的较大者，只改目标 -wal 的
+// mtime 新鲜度也随之变化（按链接路径拼 -wal 会落到根目录下不存在的文件）。
+func TestDiscoverCodexStateDBs_RootSymlinkResolvesTargetForWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows 创建符号链接需要特权")
+	}
+	stateDir, _, rootDB, subDB := codexTwoDBFixture(t)
+	for _, p := range []string{subDB, subDB + "-wal"} {
+		if err := os.WriteFile(p, []byte("fake"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join("sqlite", "state_5.sqlite"), rootDB); err != nil {
+		t.Skipf("无法创建符号链接: %v", err)
+	}
+	realSubDB, err := filepath.EvalSymlinks(subDB)
+	if err != nil {
+		t.Fatalf("resolve sub DB: %v", err)
+	}
+
+	base := time.Now()
+	mainT := base.Add(-3 * time.Hour)
+	walT := base.Add(-2 * time.Hour)
+	if err := os.Chtimes(subDB, mainT, mainT); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(subDB+"-wal", walT, walT); err != nil {
+		t.Fatal(err)
+	}
+
+	discovery, err := DiscoverCodexStateDBs(stateDir)
+	if err != nil {
+		t.Fatalf("DiscoverCodexStateDBs failed: %v", err)
+	}
+	if discovery.IncompleteErr != nil {
+		t.Fatalf("discovery must be complete, got %v", discovery.IncompleteErr)
+	}
+	if len(discovery.DBs) != 1 {
+		t.Fatalf("symlink and its target must collapse to one DB, got %d: %v", len(discovery.DBs), discovery.DBs)
+	}
+	got := discovery.DBs[0]
+	if got.Path != rootDB {
+		t.Errorf("Path = %q, want the enumerated symlink path %q", got.Path, rootDB)
+	}
+	if got.RealPath != realSubDB {
+		t.Errorf("RealPath = %q, want the target file %q", got.RealPath, realSubDB)
+	}
+	if got.Mtime.Unix() != walT.Unix() {
+		t.Errorf("Mtime = %v, want the target -wal mtime %v", got.Mtime, walT)
+	}
+
+	// 只推进目标 -wal：新鲜度必须跟随。
+	newerWal := base.Add(time.Hour)
+	if err := os.Chtimes(subDB+"-wal", newerWal, newerWal); err != nil {
+		t.Fatal(err)
+	}
+	discovery, err = DiscoverCodexStateDBs(stateDir)
+	if err != nil {
+		t.Fatalf("DiscoverCodexStateDBs after wal change failed: %v", err)
+	}
+	if len(discovery.DBs) != 1 {
+		t.Fatalf("expected 1 state DB after wal change, got %d", len(discovery.DBs))
+	}
+	if discovery.DBs[0].Mtime.Unix() != newerWal.Unix() {
+		t.Errorf("Mtime = %v, want the advanced target -wal mtime %v", discovery.DBs[0].Mtime, newerWal)
+	}
+}
+
+// sqlite/ 存在但无法枚举（如权限错误）：根目录层结果照常返回且不报错，但
+// 发现结果标记为不完整——这一层是否有库无法确认；薄封装把不完整视同失败。
+// 根目录枚举失败仍是硬错误，与不完整区分开。
+func TestDiscoverCodexStateDBs_SubdirUnreadableIsIncomplete(t *testing.T) {
+	stateDir, _, rootDB, subDB := codexTwoDBFixture(t)
+	for _, p := range []string{rootDB, subDB} {
+		if err := os.WriteFile(p, []byte("fake"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	complete, err := DiscoverCodexStateDBs(stateDir)
+	if err != nil {
+		t.Fatalf("DiscoverCodexStateDBs failed: %v", err)
+	}
+	if complete.IncompleteErr != nil || len(complete.DBs) != 2 {
+		t.Fatalf("readable layout must be complete with both DBs, got %+v, %v", complete.DBs, complete.IncompleteErr)
+	}
+
+	t.Run("unreadable subdir is incomplete", func(t *testing.T) {
+		codexInjectReadDirFailure(t, filepath.Join(stateDir, "sqlite"), fs.ErrPermission)
+		discovery, err := DiscoverCodexStateDBs(stateDir)
+		if err != nil {
+			t.Fatalf("incomplete discovery must not return error, got %v", err)
+		}
+		if discovery.IncompleteErr == nil {
+			t.Fatal("unreadable sqlite subdir must be reported as incomplete")
+		}
+		if len(discovery.DBs) != 1 || discovery.DBs[0].Path != rootDB {
+			t.Errorf("DBs = %+v, want only the root DB", discovery.DBs)
+		}
+		if _, err := FindCodexStateDBs(stateDir); err == nil {
+			t.Fatal("FindCodexStateDBs must treat incomplete discovery as failure")
+		}
+	})
+
+	t.Run("unreadable root dir is an error", func(t *testing.T) {
+		codexInjectReadDirFailure(t, stateDir, fs.ErrPermission)
+		discovery, err := DiscoverCodexStateDBs(stateDir)
+		if err == nil {
+			t.Fatal("unreadable state dir must return error")
+		}
+		if discovery.DBs != nil || discovery.IncompleteErr != nil {
+			t.Errorf("failed discovery must carry neither DBs nor IncompleteErr, got %+v", discovery)
+		}
+	})
+}
+
+// sqlite/ 不存在，或存在但不是目录：属于「确认没有这一层」，发现是完整的。
+func TestDiscoverCodexStateDBs_SubdirAbsentOrNotDirectoryIsComplete(t *testing.T) {
+	t.Run("absent", func(t *testing.T) {
+		stateDir := codexRealTempDir(t)
+		rootDB := filepath.Join(stateDir, "state_5.sqlite")
+		if err := os.WriteFile(rootDB, []byte("fake"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		discovery, err := DiscoverCodexStateDBs(stateDir)
+		if err != nil {
+			t.Fatalf("DiscoverCodexStateDBs failed: %v", err)
+		}
+		if discovery.IncompleteErr != nil {
+			t.Fatalf("absent sqlite subdir must be complete, got %v", discovery.IncompleteErr)
+		}
+		if len(discovery.DBs) != 1 || discovery.DBs[0].Path != rootDB {
+			t.Errorf("DBs = %+v, want only the root DB %q", discovery.DBs, rootDB)
+		}
+	})
+
+	t.Run("regular file", func(t *testing.T) {
+		stateDir := codexRealTempDir(t)
+		rootDB := filepath.Join(stateDir, "state_5.sqlite")
+		if err := os.WriteFile(rootDB, []byte("fake"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "sqlite"), []byte("not a directory"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		discovery, err := DiscoverCodexStateDBs(stateDir)
+		if err != nil {
+			t.Fatalf("DiscoverCodexStateDBs failed: %v", err)
+		}
+		if discovery.IncompleteErr != nil {
+			t.Fatalf("non-directory sqlite path must be complete, got %v", discovery.IncompleteErr)
+		}
+		if len(discovery.DBs) != 1 || discovery.DBs[0].Path != rootDB {
+			t.Errorf("DBs = %+v, want only the root DB %q", discovery.DBs, rootDB)
+		}
+	})
 }
 
 func TestInferClient(t *testing.T) {
@@ -1456,6 +1941,292 @@ func TestCodexCollector_DropsSessionWhenAllMessagesFiltered(t *testing.T) {
 	}
 }
 
+// ===== Codex 跨库合并 =====
+
+// 两库引用同一 thread 时，记录附带所属库的新鲜度参与合并：updated_at_ms 相等
+// 的情况下库更新的那份元数据胜出，调换新鲜度后胜出方随之改变。Dates 与
+// Incremental 两条查询路径都走合并。
+func TestCodexCollector_MergePrefersFresherDBOnEqualUpdatedAt(t *testing.T) {
+	modes := []struct {
+		name string
+		req  CollectRequest
+	}{
+		{"dates", CollectRequest{Dates: []string{}}},
+		{"incremental", CollectRequest{Incremental: true,
+			Cursors: map[string]model.SyncCursor{SyncSourceCodexState: {}}}},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			stateDir, sessionsDir, rootDB, subDB := codexTwoDBFixture(t)
+
+			rollout := filepath.Join(sessionsDir, "rollout-shared.jsonl")
+			writeRollout(t, rollout, "thread-shared", "gpt-5.4", "msg-shared")
+			createStateDBWithThreads(t, filepath.Dir(rootDB), []codexThread{
+				{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+					Title: "根目录标题", UpdatedAtMS: 2000},
+			})
+			createStateDBWithThreads(t, filepath.Dir(subDB), []codexThread{
+				{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+					Title: "子目录标题", UpdatedAtMS: 2000},
+			})
+			collector := NewCodexCollector(codexTwoDBConfig(stateDir, sessionsDir))
+
+			older := time.Now().Add(-2 * time.Hour)
+			newer := time.Now().Add(-time.Hour)
+			setCodexStateDBMtime(t, rootDB, newer)
+			setCodexStateDBMtime(t, subDB, older)
+			got := codexTitlesByID(t, collectCodexSessions(t, collector, mode.req))
+			assertCodexTitle(t, got, "thread-shared", "根目录标题", model.TitleSourceNative)
+
+			// 调换新鲜度：子目录库更新时其标题胜出。
+			setCodexStateDBMtime(t, rootDB, older)
+			setCodexStateDBMtime(t, subDB, newer)
+			got = codexTitlesByID(t, collectCodexSessions(t, collector, mode.req))
+			assertCodexTitle(t, got, "thread-shared", "子目录标题", model.TitleSourceNative)
+		})
+	}
+}
+
+// updated_at_ms 不同的两份记录以大者为准；库新鲜度只决定两库进入合并的先后，
+// 调换后胜出方不变。
+func TestCodexCollector_MergePrefersLargerUpdatedAtRegardlessOfDBMtime(t *testing.T) {
+	stateDir, sessionsDir, rootDB, subDB := codexTwoDBFixture(t)
+
+	rollout := filepath.Join(sessionsDir, "rollout-shared.jsonl")
+	writeRollout(t, rollout, "thread-shared", "gpt-5.4", "msg-shared")
+	createStateDBWithThreads(t, filepath.Dir(rootDB), []codexThread{
+		{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "更新较新的标题", UpdatedAtMS: 2000},
+	})
+	createStateDBWithThreads(t, filepath.Dir(subDB), []codexThread{
+		{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "更新较早的标题", UpdatedAtMS: 1000},
+	})
+	collector := NewCodexCollector(codexTwoDBConfig(stateDir, sessionsDir))
+	req := CollectRequest{Incremental: true,
+		Cursors: map[string]model.SyncCursor{SyncSourceCodexState: {}}}
+
+	older := time.Now().Add(-2 * time.Hour)
+	newer := time.Now().Add(-time.Hour)
+	for _, swap := range []struct {
+		name      string
+		root, sub time.Time
+	}{
+		{"root db fresher", newer, older},
+		{"subdir db fresher", older, newer},
+	} {
+		t.Run(swap.name, func(t *testing.T) {
+			setCodexStateDBMtime(t, rootDB, swap.root)
+			setCodexStateDBMtime(t, subDB, swap.sub)
+			result, err := collector.Collect(context.Background(), req, slog.Default())
+			if err != nil {
+				t.Fatalf("Collect failed: %v", err)
+			}
+			got := codexTitlesByID(t, result.Sessions)
+			assertCodexTitle(t, got, "thread-shared", "更新较新的标题", model.TitleSourceNative)
+			nc, ok := result.NextCursors[SyncSourceCodexState]
+			if !ok || nc.Value != 2000 || nc.ID != "thread-shared" {
+				t.Errorf("NextCursor = {%d,%q}, want {2000,thread-shared}", nc.Value, nc.ID)
+			}
+		})
+	}
+}
+
+// 库新鲜度与 updated_at_ms 都相等时按库路径字典序保留较小者，重复运行结果一致。
+func TestCodexCollector_MergeTieBreaksBySmallerDBPath(t *testing.T) {
+	stateDir, sessionsDir, rootDB, subDB := codexTwoDBFixture(t)
+
+	rollout := filepath.Join(sessionsDir, "rollout-shared.jsonl")
+	writeRollout(t, rollout, "thread-shared", "gpt-5.4", "msg-shared")
+	createStateDBWithThreads(t, filepath.Dir(rootDB), []codexThread{
+		{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "根目录标题", UpdatedAtMS: 2000},
+	})
+	createStateDBWithThreads(t, filepath.Dir(subDB), []codexThread{
+		{ID: "thread-shared", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "子目录标题", UpdatedAtMS: 2000},
+	})
+	collector := NewCodexCollector(codexTwoDBConfig(stateDir, sessionsDir))
+
+	same := time.Now().Add(-time.Hour)
+	setCodexStateDBMtime(t, rootDB, same)
+	setCodexStateDBMtime(t, subDB, same)
+	wantTitle := "根目录标题"
+	if subDB < rootDB {
+		wantTitle = "子目录标题"
+	}
+
+	for run := 1; run <= 2; run++ {
+		result, err := collector.Collect(context.Background(), CollectRequest{
+			Incremental: true,
+			Cursors:     map[string]model.SyncCursor{SyncSourceCodexState: {}},
+		}, slog.Default())
+		if err != nil {
+			t.Fatalf("run %d Collect failed: %v", run, err)
+		}
+		got := codexTitlesByID(t, result.Sessions)
+		assertCodexTitle(t, got, "thread-shared", wantTitle, model.TitleSourceNative)
+	}
+}
+
+// 两库引用同一 rollout 时只解析一次，各库独有的 thread 照常产出。
+func TestCodexCollector_MergedThreadParsesRolloutOnce(t *testing.T) {
+	modes := []struct {
+		name string
+		req  CollectRequest
+	}{
+		{"dates", CollectRequest{Dates: []string{}}},
+		{"incremental", CollectRequest{Incremental: true,
+			Cursors: map[string]model.SyncCursor{SyncSourceCodexState: {}}}},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			stateDir, sessionsDir, rootDB, subDB := codexTwoDBFixture(t)
+
+			shared := filepath.Join(sessionsDir, "rollout-shared.jsonl")
+			onlyRoot := filepath.Join(sessionsDir, "rollout-root.jsonl")
+			onlySub := filepath.Join(sessionsDir, "rollout-sub.jsonl")
+			writeRollout(t, shared, "thread-shared", "gpt-5.4", "msg-shared")
+			writeRollout(t, onlyRoot, "thread-root", "gpt-5.4", "msg-root")
+			writeRollout(t, onlySub, "thread-sub", "gpt-5.4", "msg-sub")
+			createStateDBWithThreads(t, filepath.Dir(rootDB), []codexThread{
+				{ID: "thread-shared", RolloutPath: shared, Cwd: "/tmp/a", Source: "cli", UpdatedAtMS: 2000},
+				{ID: "thread-root", RolloutPath: onlyRoot, Cwd: "/tmp/a", Source: "cli", UpdatedAtMS: 1500},
+			})
+			createStateDBWithThreads(t, filepath.Dir(subDB), []codexThread{
+				{ID: "thread-shared", RolloutPath: shared, Cwd: "/tmp/a", Source: "cli", UpdatedAtMS: 2000},
+				{ID: "thread-sub", RolloutPath: onlySub, Cwd: "/tmp/a", Source: "cli", UpdatedAtMS: 1000},
+			})
+			collector := NewCodexCollector(codexTwoDBConfig(stateDir, sessionsDir))
+
+			result, err := collector.Collect(context.Background(), mode.req, slog.Default())
+			if err != nil {
+				t.Fatalf("Collect failed: %v", err)
+			}
+			if len(result.FileStatuses) != 3 {
+				t.Errorf("FileStatuses = %d, want 3 (shared rollout parsed once): %+v",
+					len(result.FileStatuses), result.FileStatuses)
+			}
+			seen := map[string]int{}
+			for _, fs := range result.FileStatuses {
+				seen[fs.Path]++
+			}
+			for _, p := range []string{shared, onlyRoot, onlySub} {
+				if seen[p] != 1 {
+					t.Errorf("rollout %s parsed %d times, want 1", p, seen[p])
+				}
+			}
+			if len(result.Messages) != 3 || len(result.Sessions) != 3 {
+				t.Errorf("got %d messages / %d sessions, want 3 / 3", len(result.Messages), len(result.Sessions))
+			}
+		})
+	}
+}
+
+// better 的三级裁定与参数顺序无关：每一级都构造让低级别判定指向相反方向的
+// 用例，确认高级别优先。
+func TestBetter_IsOrderIndependent(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	newer := time.Now()
+	largerUpdated := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 2000, Title: "larger updated_at"},
+		db: StateDBInfo{Path: "/b/state_5.sqlite", Mtime: base},
+	}
+	fresherDB := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 1000, Title: "fresher db"},
+		db: StateDBInfo{Path: "/a/state_5.sqlite", Mtime: newer},
+	}
+	fresherLargerPath := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 1000, Title: "fresher db, larger path"},
+		db: StateDBInfo{Path: "/b/state_5.sqlite", Mtime: newer},
+	}
+	stalerSmallerPath := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 1000, Title: "staler db, smaller path"},
+		db: StateDBInfo{Path: "/a/state_5.sqlite", Mtime: base},
+	}
+	smallerPath := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 1000, Title: "smaller path"},
+		db: StateDBInfo{Path: "/a/state_5.sqlite", Mtime: newer},
+	}
+	largerPath := threadWithDB{
+		th: codexThread{ID: "thread-1", UpdatedAtMS: 1000, Title: "larger path"},
+		db: StateDBInfo{Path: "/b/state_5.sqlite", Mtime: newer},
+	}
+	cases := []struct {
+		name string
+		a, b threadWithDB
+		want threadWithDB
+	}{
+		{"larger updated_at beats fresher db and smaller path", largerUpdated, fresherDB, largerUpdated},
+		{"fresher db beats smaller path", fresherLargerPath, stalerSmallerPath, fresherLargerPath},
+		{"smaller path wins on full tie", smallerPath, largerPath, smallerPath},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := better(tc.a, tc.b); got != tc.want {
+				t.Errorf("better(a,b) = %+v, want %+v", got, tc.want)
+			}
+			if got := better(tc.b, tc.a); got != tc.want {
+				t.Errorf("better(b,a) = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	// 完全相同的记录互换参数后仍等价。
+	same := threadWithDB{th: codexThread{ID: "thread-1", UpdatedAtMS: 1000},
+		db: StateDBInfo{Path: "/a/state_5.sqlite", Mtime: newer}}
+	if better(same, same) != same {
+		t.Errorf("better(same, same) = %+v, want %+v", better(same, same), same)
+	}
+}
+
+// 合并按 id 折叠多路记录，先放入哪一路都不改变结果（对应先补扫库后已见库
+// 及反向两种进入顺序）。
+func TestMergeCodexThreads_IsOrderIndependent(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	newer := time.Now()
+	seenDB := threadWithDB{
+		th: codexThread{ID: "thread-shared", UpdatedAtMS: 2000, Title: "seen db"},
+		db: StateDBInfo{Path: "/root/state_5.sqlite", Mtime: newer},
+	}
+	backfillDB := threadWithDB{
+		th: codexThread{ID: "thread-shared", UpdatedAtMS: 2000, Title: "backfill db"},
+		db: StateDBInfo{Path: "/sqlite/state_5.sqlite", Mtime: base},
+	}
+	onlySeen := threadWithDB{
+		th: codexThread{ID: "thread-only-seen", UpdatedAtMS: 1500, Title: "only seen"},
+		db: StateDBInfo{Path: "/root/state_5.sqlite", Mtime: newer},
+	}
+	onlyBackfill := threadWithDB{
+		th: codexThread{ID: "thread-only-backfill", UpdatedAtMS: 1000, Title: "only backfill"},
+		db: StateDBInfo{Path: "/sqlite/state_5.sqlite", Mtime: base},
+	}
+
+	forward := map[string]threadWithDB{}
+	mergeCodexThreads(forward, []threadWithDB{seenDB, onlySeen})
+	mergeCodexThreads(forward, []threadWithDB{backfillDB, onlyBackfill})
+
+	backward := map[string]threadWithDB{}
+	mergeCodexThreads(backward, []threadWithDB{backfillDB, onlyBackfill})
+	mergeCodexThreads(backward, []threadWithDB{seenDB, onlySeen})
+
+	if len(forward) != 3 || len(backward) != 3 {
+		t.Fatalf("merged sizes = %d / %d, want 3 / 3", len(forward), len(backward))
+	}
+	for id, want := range map[string]threadWithDB{
+		"thread-shared":        seenDB,
+		"thread-only-seen":     onlySeen,
+		"thread-only-backfill": onlyBackfill,
+	} {
+		if forward[id] != want {
+			t.Errorf("forward[%s] = %+v, want %+v", id, forward[id], want)
+		}
+		if backward[id] != want {
+			t.Errorf("backward[%s] = %+v, want %+v", id, backward[id], want)
+		}
+	}
+}
+
 // ===== Codex 多 state DB 降级测试 =====
 
 func TestCodex_StateDBFailure_LogsWarn(t *testing.T) {
@@ -1541,6 +2312,62 @@ func filterSharedMessages(msgs []model.Message, prefix string) []model.Message {
 		}
 	}
 	return out
+}
+
+// codexTwoDBFixture 建立状态根目录与其固定 sqlite/ 子目录两层布局，返回
+// (state_dir, sessions_dir, 根目录库路径, 子目录库路径)。两个库文件由调用方
+// 用 createStateDBWithThreads 写入内容。
+func codexTwoDBFixture(t *testing.T) (stateDir, sessionsDir, rootDB, subDB string) {
+	t.Helper()
+	tmp := t.TempDir()
+	stateDir = filepath.Join(tmp, "state")
+	sessionsDir = filepath.Join(tmp, "sessions")
+	rootDB = filepath.Join(stateDir, "state_5.sqlite")
+	subDB = filepath.Join(stateDir, "sqlite", "state_5.sqlite")
+	for _, dir := range []string{filepath.Dir(rootDB), filepath.Dir(subDB), sessionsDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	return stateDir, sessionsDir, rootDB, subDB
+}
+
+// codexTwoDBConfig 构造指向给定目录的 Codex 客户端配置。
+func codexTwoDBConfig(stateDir, sessionsDir string) *config.Config {
+	return &config.Config{Clients: map[string]config.Client{
+		"codex": {Enabled: true, Paths: map[string]string{
+			"state_dir": stateDir, "sessions_dir": sessionsDir,
+		}},
+	}}
+}
+
+// setCodexStateDBMtime 设置状态库的修改时间以控制库新鲜度：主文件必设，
+// 同名 -wal 伴随文件存在时一并设置（新鲜度取两者较大值）。
+func setCodexStateDBMtime(t *testing.T, dbPath string, mtime time.Time) {
+	t.Helper()
+	if err := os.Chtimes(dbPath, mtime, mtime); err != nil {
+		t.Fatalf("Chtimes %s: %v", dbPath, err)
+	}
+	if wal := dbPath + "-wal"; fileExists(wal) {
+		if err := os.Chtimes(wal, mtime, mtime); err != nil {
+			t.Fatalf("Chtimes %s: %v", wal, err)
+		}
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// collectCodexSessions 执行一次采集并返回 Sessions。
+func collectCodexSessions(t *testing.T, c *CodexCollector, req CollectRequest) []model.Session {
+	t.Helper()
+	result, err := c.Collect(context.Background(), req, slog.Default())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	return result.Sessions
 }
 
 // createStateDBWithThreads 在 stateDir 下创建单个 state_5.sqlite，插入给定 threads。

@@ -344,29 +344,63 @@ func TestCodexCollector_SiblingResolutionReverse(t *testing.T) {
 	})
 }
 
-// 负向：两形态皆缺（真实文件丢失）维持现状 warn + partialErr；Incremental 下
-// partialErr 抑制游标推进（不得静默、不得死循环豁免）。
-func TestCodexCollector_SiblingBothMissingPartialErr(t *testing.T) {
+// 结案：两形态皆缺（真实文件丢失）时 rollout 确认不存在（stat 错误满足
+// errors.Is(err, os.ErrNotExist)），按「无 rollout」结案——不计入 partialErr、
+// 不产出消息与文件状态、Incremental 下全局游标推进；日志为恰一条带
+// rollout_path/thread_id 属性的 Info，且不出现 access failed Warn。计入部分失败
+// 会让轮末门控永不成立、已见集合与游标不写，补扫机制被单条陈旧记录永久卡死。
+// 其余 stat 错误（权限、I/O）与非普通文件的阻断保护由
+// TestCodexCollector_BadRolloutStillBlocksCursors 与
+// TestCodexCollector_SiblingNotRegularFile 覆盖。
+func TestCodexCollector_SiblingBothMissingClosesThread(t *testing.T) {
 	sessions := t.TempDir()
 	stateDir := filepath.Join(filepath.Dir(sessions), "state")
 	if err := os.MkdirAll(stateDir, 0755); err != nil {
 		t.Fatal(err)
 	}
+	gonePath := filepath.Join(sessions, "rollout-gone.jsonl")
 	createStateDBWithThreads(t, stateDir, []codexThread{{
-		ID: "gone", RolloutPath: filepath.Join(sessions, "rollout-gone.jsonl"),
+		ID: "gone", RolloutPath: gonePath,
 		Source: "cli", CreatedAtMS: 1, UpdatedAtMS: 100,
 	}})
 
+	handler := &testLogHandler{}
 	result, err := NewCodexCollector(testCodexConfig(stateDir, sessions)).Collect(
-		context.Background(), CollectRequest{Incremental: true}, slog.Default())
+		context.Background(), CollectRequest{Incremental: true}, slog.New(handler))
 	if err != nil {
-		t.Fatalf("Collect failed: %v（部分失败不得终止）", err)
+		t.Fatalf("Collect failed: %v", err)
 	}
-	if result.PartialErr == nil {
-		t.Fatal("两形态皆缺必须报 partialErr（真实文件丢失不得静默）")
+	if result.PartialErr != nil {
+		t.Fatalf("确认不存在的 rollout 不得计入 partialErr: %v", result.PartialErr)
 	}
-	if result.NextCursors != nil {
-		t.Fatalf("partialErr 非空时游标不得推进: %+v", result.NextCursors)
+	if len(result.Messages) != 0 || len(result.FileStatuses) != 0 {
+		t.Fatalf("结案不得产出消息与文件状态: messages=%d fileStatuses=%d",
+			len(result.Messages), len(result.FileStatuses))
+	}
+	if result.NextCursors == nil {
+		t.Fatal("结案轮必须写游标: NextCursors 为 nil")
+	}
+	codexAssertCursor(t, result, 100, "gone")
+
+	const closeLog = "Codex rollout_path no longer exists, skipped"
+	closed := 0
+	for _, rec := range handler.Records() {
+		if rec.Level != slog.LevelInfo || rec.Message != closeLog {
+			continue
+		}
+		closed++
+		if path, ok := codexLogAttrValue(rec, "rollout_path"); !ok || path != gonePath {
+			t.Errorf("结案日志 rollout_path = %q (present=%v), want %q", path, ok, gonePath)
+		}
+		if id, ok := codexLogAttrValue(rec, "thread_id"); !ok || id != "gone" {
+			t.Errorf("结案日志 thread_id = %q (present=%v), want gone", id, ok)
+		}
+	}
+	if closed != 1 {
+		t.Fatalf("应恰有一条结案 Info 日志, got %d: %v", closed, handler.Messages())
+	}
+	if handler.HasMessage("Codex rollout_path access failed") {
+		t.Errorf("确认不存在不得报 access failed Warn: %v", handler.Messages())
 	}
 }
 

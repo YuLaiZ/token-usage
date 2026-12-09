@@ -276,7 +276,8 @@ func claudeWatchRoots(dir, home string) (strong, optional []string) {
 }
 
 // sqliteMonitorClients 是 client 源 SQLite poller 监控的客户端与其路径键。
-// opencode/zcode/mimocode 监控单个 db 文件；codex 为 state_dir 目录 glob 轮询。
+// opencode/zcode/mimocode 监控单个 db 文件；codex 的 state_dir 是状态根目录，
+// 经采集侧发现函数轮询根目录与 sqlite/ 子目录两层的 state_*.sqlite。
 // 四者同属「路径键非空即装配」的静态判定；db 指纹统一取 max(db, -wal) mtime
 // （zcode/mimocode 为 WAL 模式持续写 -wal，opencode 同样纳入该检查）。
 var sqliteMonitorClients = []struct {
@@ -475,9 +476,10 @@ func (a *Analyzer) setupFromConfig(cfg *config.Config, debounceDuration time.Dur
 	// client 源 SQLite poller 固定 Incremental 请求（OpenCode/ZCode/MiMoCode/Codex state DB）。
 	// Codex 双重监控取舍：state DB 是主源（包含完整 session 元数据），rollout JSONL
 	// 是辅助（记录原始 API 调用）；两者都监控，串行化锁下并发重复不造成数据错误
-	// （UpsertMessage 主键 upsert 幂等）。state_dir 按字面值读取目录再对文件名应用
-	// state_*.sqlite 模式：Codex 升级或首次启动后可能新建 state DB，每次 tick 重新
-	// 扫描可覆盖新增、替换和删除，也不会把目录名中的 glob 字符误当成语法。
+	// （UpsertMessage 主键 upsert 幂等）。Codex 的 state_dir 是状态根目录：每 tick
+	// 经采集侧发现函数枚举根目录与 sqlite/ 子目录两层的 state_*.sqlite，指纹覆盖
+	// 全部库及其 -wal，可覆盖新增、替换和删除；库集合从非空变为空时仍提交一次，
+	// 让采集侧跑一轮空集合请求以收敛状态。
 	clientReq := collector.CollectRequest{Incremental: true}
 	for _, sc := range sqliteMonitorClients {
 		if !clientPathConfigured(cfg, sc.name, sc.pathKey) {
@@ -486,7 +488,7 @@ func (a *Analyzer) setupFromConfig(cfg *config.Config, debounceDuration time.Dur
 		clientCfg, _ := cfg.ClientConfig(sc.name)
 		path := clientCfg.Paths[sc.pathKey]
 		if sc.name == "codex" {
-			a.addSQLiteDirGlobPoller(sc.name, path, "state_*.sqlite", clientReq, interval)
+			a.addSQLiteStateDirPoller(sc.name, path, clientReq, interval)
 		} else {
 			a.addSQLitePoller(sc.name, path, clientReq, interval)
 		}
@@ -545,8 +547,10 @@ func (a *Analyzer) addSQLitePoller(clientName, dbPath string, request collector.
 	a.sqlitePollers = append(a.sqlitePollers, poller)
 }
 
-func (a *Analyzer) addSQLiteDirGlobPoller(clientName, dir, pattern string, request collector.CollectRequest, interval time.Duration) {
-	poller := newSQLiteDirGlobPoller(dir, pattern, clientName, request, interval, a.monitorSubmit, a.logger)
+// addSQLiteStateDirPoller 构造并注册一个经状态目录发现的 Codex 状态库轮询器
+// （根目录 + sqlite/ 子目录两层枚举；库集合从非空变为空时仍提交一次）。
+func (a *Analyzer) addSQLiteStateDirPoller(clientName, stateDir string, request collector.CollectRequest, interval time.Duration) {
+	poller := newSQLiteStateDirPoller(stateDir, clientName, request, interval, a.monitorSubmit, a.logger)
 	poller.signalReady = a.newMonitorSignaler()
 	a.readyWg.Add(1)
 	a.sqlitePollers = append(a.sqlitePollers, poller)

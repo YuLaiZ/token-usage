@@ -168,11 +168,15 @@ func TestCodexReal_ThreadsPathResolvesAllSiblings(t *testing.T) {
 
 func mustFindStateDBs(t *testing.T, stateDir string) []string {
 	t.Helper()
-	dbs, err := findStateDBs(stateDir)
+	infos, err := FindCodexStateDBs(stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dbs
+	paths := make([]string, len(infos))
+	for i, dbInfo := range infos {
+		paths[i] = dbInfo.Path
+	}
+	return paths
 }
 
 // C. 压缩前后等价对账：磁盘上每个 .zst 解压解析的结果，与压缩前备份同名

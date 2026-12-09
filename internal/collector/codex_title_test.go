@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/YuLaiZ/token-usage/internal/config"
 	"github.com/YuLaiZ/token-usage/internal/model"
@@ -238,4 +239,193 @@ func TestCodexChildThreadFallbackTitleFormat(t *testing.T) {
 	if got := CodexChildThreadFallbackTitle("short"); got != "Codex 子线程 · short" {
 		t.Fatalf("got %q", got)
 	}
+}
+
+// === 标题回填跨库裁定（多库登记同一 thread 时与采集合并同一规则选标题） ===
+
+// codexDualStateEnv 组装根目录 + sqlite/ 子目录双状态库的采集环境：rollout
+// 放在 sessions_dir 下且不含标题（回填只能来自 state DB），返回 collector、
+// 两库文件路径与 rollout 路径；两库文件路径供 os.Chtimes 控制库新鲜度。
+func codexDualStateEnv(t *testing.T) (*CodexCollector, string, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	sessionsDir := filepath.Join(tmp, "sessions")
+	os.MkdirAll(stateDir, 0755)
+	os.MkdirAll(sessionsDir, 0755)
+	rollout := filepath.Join(sessionsDir, "rollout-dual.jsonl")
+	writeRollout(t, rollout, "thread-dual", "gpt-5.4", "msg-dual")
+	rootDB := filepath.Join(stateDir, "state_5.sqlite")
+	subDB := filepath.Join(stateDir, "sqlite", "state_5.sqlite")
+	cfg := &config.Config{Clients: map[string]config.Client{
+		"codex": {Enabled: true, Paths: map[string]string{
+			"state_dir": stateDir, "sessions_dir": sessionsDir,
+		}},
+	}}
+	return NewCodexCollector(cfg), rootDB, subDB, rollout
+}
+
+// insertDualStateThreads 在根目录库与 sqlite/ 子目录库各插入一条记录，模拟
+// 两库重叠登记同一 thread（title / updated_at_ms / thread_source 可不同）；
+// 子目录由本函数按需创建。
+func insertDualStateThreads(t *testing.T, rootDB, subDB string, root, sub codexThread) {
+	t.Helper()
+	for _, dir := range []string{filepath.Dir(rootDB), filepath.Dir(subDB)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createStateDBWithThreads(t, filepath.Dir(rootDB), []codexThread{root})
+	createStateDBWithThreads(t, filepath.Dir(subDB), []codexThread{sub})
+}
+
+// setDualStateMtimes 设置两库主文件的修改时间（rootFresh 决定哪库更新）。
+// 若库旁存在 -wal 伴随文件则一并设置，保证「主文件与 -wal 取 max」的库新鲜
+// 度输入就是本函数设置的值。
+func setDualStateMtimes(t *testing.T, rootDB, subDB string, rootFresh bool) {
+	t.Helper()
+	stale := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	fresh := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	rootTS, subTS := stale, fresh
+	if rootFresh {
+		rootTS, subTS = fresh, stale
+	}
+	setDBMtime(t, rootDB, rootTS)
+	setDBMtime(t, subDB, subTS)
+}
+
+func setDBMtime(t *testing.T, dbPath string, ts time.Time) {
+	t.Helper()
+	if err := os.Chtimes(dbPath, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	wal := dbPath + "-wal"
+	if _, err := os.Stat(wal); err == nil {
+		if err := os.Chtimes(wal, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+// TestCodexCollector_ExistingJSONLBackfillPicksFresherDBTitle：rollout 全扫
+// 回填路径下，同 thread 两库同 updated_at_ms、标题不同时按库新鲜度裁定——
+// mtime 新的库标题胜出；调换两库 mtime 后胜出方翻转，证明裁决依据是新鲜度
+// 而非固定的目录遍历顺序。
+func TestCodexCollector_ExistingJSONLBackfillPicksFresherDBTitle(t *testing.T) {
+	c, rootDB, subDB, rollout := codexDualStateEnv(t)
+	insertDualStateThreads(t, rootDB, subDB,
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "新标题", UpdatedAtMS: 1000},
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "旧标题", UpdatedAtMS: 1000})
+
+	assertBackfillTitle := func(want string) {
+		t.Helper()
+		result, err := c.Collect(context.Background(), CollectRequest{ScanExistingJSONL: true}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Sessions) != 1 {
+			t.Fatalf("expected 1 session, got %d", len(result.Sessions))
+		}
+		if result.Sessions[0].Title != want {
+			t.Fatalf("backfilled Title = %q, want %q", result.Sessions[0].Title, want)
+		}
+	}
+
+	setDualStateMtimes(t, rootDB, subDB, true)
+	assertBackfillTitle("新标题")
+
+	setDualStateMtimes(t, rootDB, subDB, false)
+	assertBackfillTitle("旧标题")
+}
+
+// TestCodexReadStateThreadMetaPicksFresherDBTitle：标题同步读取路径同一裁定
+// ——同 thread 两库同 updated_at_ms、标题不同时返回新鲜库的标题；调换 mtime
+// 后翻转。
+func TestCodexReadStateThreadMetaPicksFresherDBTitle(t *testing.T) {
+	c, rootDB, subDB, rollout := codexDualStateEnv(t)
+	insertDualStateThreads(t, rootDB, subDB,
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "新标题", UpdatedAtMS: 1000},
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "旧标题", UpdatedAtMS: 1000})
+
+	assertMetaTitle := func(want string) {
+		t.Helper()
+		metas, err := ReadCodexStateThreadMeta(context.Background(), c.stateDir, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, ok := metas["thread-dual"]
+		if !ok {
+			t.Fatal("thread-dual 缺失")
+		}
+		if meta.Title != want {
+			t.Fatalf("meta Title = %q, want %q", meta.Title, want)
+		}
+	}
+
+	setDualStateMtimes(t, rootDB, subDB, true)
+	assertMetaTitle("新标题")
+
+	setDualStateMtimes(t, rootDB, subDB, false)
+	assertMetaTitle("旧标题")
+}
+
+// TestCodexReadStateThreadMetaChildThreadUnionAcrossDBs：子线程判定取两库
+// 并集——仅落败方库（同 updated_at_ms、mtime 旧）的 thread_source 为
+// subagent 时合并结果仍判子线程；标题仍取胜出库的版本，不随并集变化。
+func TestCodexReadStateThreadMetaChildThreadUnionAcrossDBs(t *testing.T) {
+	c, rootDB, subDB, rollout := codexDualStateEnv(t)
+	insertDualStateThreads(t, rootDB, subDB,
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "新标题", UpdatedAtMS: 1000, ThreadSource: "user"},
+		codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+			Title: "旧标题", UpdatedAtMS: 1000, ThreadSource: "subagent"})
+	setDualStateMtimes(t, rootDB, subDB, true)
+
+	metas, err := ReadCodexStateThreadMeta(context.Background(), c.stateDir, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := metas["thread-dual"]
+	if !ok {
+		t.Fatal("thread-dual 缺失")
+	}
+	if meta.Title != "新标题" {
+		t.Fatalf("meta Title = %q, want 胜出库的 %q", meta.Title, "新标题")
+	}
+	if !meta.ChildThread {
+		t.Fatal("落败方库 thread_source=subagent，合并后 ChildThread 应为 true")
+	}
+}
+
+// TestCodexReadStateThreadMetaUpdatedAtBeatsMtime：updated_at_ms 不同时以
+// ① 级裁定，方向与库新鲜度相反——updated_at_ms 大的一方胜出，即便其库
+// mtime 旧。两个方向各验证一次。
+func TestCodexReadStateThreadMetaUpdatedAtBeatsMtime(t *testing.T) {
+	assertWinner := func(rootU, subU int64, rootFresh bool, want string) {
+		t.Helper()
+		c, rootDB, subDB, rollout := codexDualStateEnv(t)
+		insertDualStateThreads(t, rootDB, subDB,
+			codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+				Title: "根库标题", UpdatedAtMS: rootU},
+			codexThread{ID: "thread-dual", RolloutPath: rollout, Cwd: "/tmp/a", Source: "cli",
+				Title: "子库标题", UpdatedAtMS: subU})
+		setDualStateMtimes(t, rootDB, subDB, rootFresh)
+		metas, err := ReadCodexStateThreadMeta(context.Background(), c.stateDir, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := metas["thread-dual"].Title; got != want {
+			t.Fatalf("meta Title = %q, want %q", got, want)
+		}
+	}
+	// 子库 updated_at_ms 更大但 mtime 旧 → 子库标题胜。
+	assertWinner(1000, 2000, true, "子库标题")
+	// 根库 updated_at_ms 更大但 mtime 旧 → 根库标题胜。
+	assertWinner(2000, 1000, false, "根库标题")
 }
