@@ -22,9 +22,10 @@ import (
 // assistant/message 与 assistant/attempt（自带 provider/model 与四桶 token）；
 // ignorable 的 plugin:* 记录自带独立调用的用量，逐条计一行。
 // token 数据不完整、归属路由完全缺失的插件记录照常处理并输出告警：
-// 同一（记录类型,原因）的 Warn 每进程只出一次；与主对话样本相同的
-// 插件记录判为副本，不重复计入、只逐条出 Debug。采集器只读，
-// 不依赖网络、密钥或 DSH 运行。
+// 同一（记录类型,原因）的 Warn 每进程只出一次；压缩摘要的冲突与诊断
+// 告警同样按（原因,标识）只 Warn 一次、后续降为 Debug，避免守护进程
+// 周期重扫刷屏。与主对话样本相同的插件记录判为副本，不重复计入、
+// 只逐条出 Debug。采集器只读，不依赖网络、密钥或 DSH 运行。
 type DSHCollector struct {
 	cfg   *config.Config
 	cache *dshCache
@@ -32,6 +33,9 @@ type DSHCollector struct {
 	// 必须经得起并发调用与 -race 检测。
 	pluginAlertMu sync.Mutex
 	pluginAlerts  map[dshPluginAlertKey]struct{}
+	// compactionAlertMu 保护 compactionAlerts：语义同 pluginAlerts。
+	compactionAlertMu sync.Mutex
+	compactionAlerts  map[dshCompactionAlertKey]struct{}
 }
 
 // dshPluginAlertKey 是插件告警的去重键：同一（记录类型,原因）只在
@@ -43,12 +47,25 @@ type dshPluginAlertKey struct {
 	reason     dshPluginNoteReason
 }
 
+// dshCompactionAlertConflict 是冲突告警在去重表中的固定 reason 标记：
+// 冲突本身没有诊断原因可细分，按 compaction id 维度去重。
+const dshCompactionAlertConflict = "conflict"
+
+// dshCompactionAlertKey 是压缩摘要告警的去重键：冲突告警 reason 固定为
+// conflict、id 为 compaction id；诊断告警没有 compaction id 可用，reason
+// 为诊断原因、id 为日志路径。不同 reason 或不同 id 互不吞掉。
+type dshCompactionAlertKey struct {
+	reason string
+	id     string
+}
+
 // NewDSHCollector 基于全局配置构造采集器。
 func NewDSHCollector(cfg *config.Config) *DSHCollector {
 	return &DSHCollector{
-		cfg:          cfg,
-		cache:        newDSHCache(),
-		pluginAlerts: make(map[dshPluginAlertKey]struct{}),
+		cfg:              cfg,
+		cache:            newDSHCache(),
+		pluginAlerts:     make(map[dshPluginAlertKey]struct{}),
+		compactionAlerts: make(map[dshCompactionAlertKey]struct{}),
 	}
 }
 
@@ -86,6 +103,7 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 	var result CollectResult
 	var errs []error
 	seen := make(map[string]string)
+	compactions := make(map[string]dshCompactionWinner)
 	for _, message := range discovery.Errors {
 		errs = append(errs, errors.New(message))
 	}
@@ -96,6 +114,7 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 		}
 		before := fsident.SnapshotOfFile(candidate.Path)
 		if entry, ok := c.cache.get(candidate.Path, before); ok {
+			c.mergeDSHCompactions(compactions, entry.compactions, entry.compactionSession, logger)
 			if duplicate, err := dshCheckDuplicate(seen, candidate.Path, entry.sessions); err != nil {
 				errs = append(errs, err)
 				continue
@@ -141,12 +160,22 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 				"path", candidate.Path, "version", decoded.Header.Version)
 			continue
 		}
-		if decoded.AllInherited {
+		parsed := buildDSHResult(decoded)
+		// 诊断备注按（原因, 日志路径）去重：活跃会话每轮重解析都会再次
+		// 带回同一批备注，首 Warn 后续降为 Debug，避免守护进程轮次刷屏。
+		for reason, count := range parsed.CompactionNotes {
+			c.reportCompactionAlert(logger,
+				dshCompactionAlertKey{reason: reason, id: candidate.Path},
+				"dsh compaction summary diagnostic",
+				"path", candidate.Path, "reason", reason, "count", count)
+		}
+		if decoded.AllInherited && len(parsed.Compactions) == 0 {
 			logger.Warn("skip fully inherited dsh session", "path", candidate.Path)
 			continue
 		}
-		parsed := buildDSHResult(decoded)
 		c.reportDSHPluginNotes(logger, parsed.PluginNotes)
+		// 同会话的不同日志可能各自包含有效摘要，按压缩 ID 合并后再判定普通会话重复。
+		c.mergeDSHCompactions(compactions, parsed.Compactions, parsed.CompactionSession, logger)
 		if duplicate, err := dshCheckDuplicate(seen, candidate.Path, parsed.Sessions); err != nil {
 			errs = append(errs, err)
 			continue
@@ -155,11 +184,13 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 		}
 		if before == after && fsident.Valid(before) && status.FullyParsed() {
 			c.cache.put(candidate.Path, before, dshCacheEntry{
-				snapshot: before,
-				messages: parsed.Messages,
-				sessions: parsed.Sessions,
-				obsolete: parsed.Obsolete,
-				statuses: []FileScanStatus{status},
+				snapshot:          before,
+				messages:          parsed.Messages,
+				sessions:          parsed.Sessions,
+				obsolete:          parsed.Obsolete,
+				compactions:       parsed.Compactions,
+				compactionSession: parsed.CompactionSession,
+				statuses:          []FileScanStatus{status},
 			})
 		}
 		result.Messages = append(result.Messages, toModelMessages(filterDSHMessages(parsed.Messages, req.Dates))...)
@@ -167,6 +198,7 @@ func (c *DSHCollector) Collect(ctx context.Context, req CollectRequest, logger *
 		result.DSHObsolete = append(result.DSHObsolete, toDSHObsolete(filterDSHObsolete(parsed.Obsolete, req.Dates))...)
 	}
 
+	appendDSHCompactions(&result, compactions, req.Dates)
 	if len(errs) > 0 {
 		result.PartialErr = errors.Join(errs...)
 	}
@@ -199,6 +231,28 @@ func (c *DSHCollector) reportDSHPluginNotes(logger *slog.Logger, notes []dshPlug
 	}
 }
 
+// reportCompactionAlert 输出压缩摘要告警：同一（原因, id）键在采集器实例内
+// 首次 Warn、后续降为 Debug——守护进程周期重扫会让活跃会话每轮重复触发
+// 同一异常，不去重会每个轮次刷屏；属性字段与首次告警完全一致。去重表
+// 惰性初始化，nil map 不 panic，零值采集器同样安全。
+func (c *DSHCollector) reportCompactionAlert(logger *slog.Logger, key dshCompactionAlertKey, message string, attrs ...any) {
+	c.compactionAlertMu.Lock()
+	first := false
+	if c.compactionAlerts == nil {
+		c.compactionAlerts = make(map[dshCompactionAlertKey]struct{})
+	}
+	if _, seen := c.compactionAlerts[key]; !seen {
+		c.compactionAlerts[key] = struct{}{}
+		first = true
+	}
+	c.compactionAlertMu.Unlock()
+	if first {
+		logger.Warn(message, attrs...)
+		return
+	}
+	logger.Debug(message, attrs...)
+}
+
 // sessionsRoot 从 [clients.dsh].paths.sessions_dir 解析会话根；未配置时返回空。
 func (c *DSHCollector) sessionsRoot() string {
 	if c == nil || c.cfg == nil {
@@ -220,7 +274,7 @@ func dshExpandHome(path string) string {
 	return path
 }
 
-// dshCheckDuplicate 检查本轮候选里是否出现重复 session id；缓存命中同样参与。
+// dshCheckDuplicate 检查本轮普通会话是否重复；压缩摘要通过自己的 ID 去重。
 func dshCheckDuplicate(seen map[string]string, path string, sessions []model.Session) (bool, error) {
 	if len(sessions) == 0 {
 		return false, nil

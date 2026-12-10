@@ -38,7 +38,7 @@ func TestBuildDSHParentID(t *testing.T) {
 	}
 }
 
-func TestBuildDSHIgnoresCompactionSummary(t *testing.T) {
+func TestBuildDSHCollectsCompactionSeparately(t *testing.T) {
 	decoded := dshTestDecoded(
 		dshTestEvent(t, "compaction/summary", 1, 1000,
 			`{"compactionId":"c1","summary":"x","provider":"p","model":"m","usage":`+dshUsage100+`}`),
@@ -47,6 +47,10 @@ func TestBuildDSHIgnoresCompactionSummary(t *testing.T) {
 	result := buildDSHResult(decoded)
 	if len(result.Messages) != 1 || result.Messages[0].TotalTokens != 250 {
 		t.Fatalf("messages = %+v, want only the assistant message", result.Messages)
+	}
+	if len(result.Compactions) != 1 || result.Compactions[0].message.TotalTokens != 100 ||
+		result.Compactions[0].id != "dsh:compaction:c1" {
+		t.Fatalf("compactions = %+v, want one 100-token summary", result.Compactions)
 	}
 }
 

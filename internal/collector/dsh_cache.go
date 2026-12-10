@@ -9,11 +9,13 @@ import (
 
 // dshCacheEntry 是一次完整解析的结果，按文件指纹缓存。
 type dshCacheEntry struct {
-	snapshot model.FileSnapshot
-	messages []parsedMessage
-	sessions []model.Session
-	obsolete []parsedObsolete
-	statuses []FileScanStatus
+	snapshot          model.FileSnapshot
+	messages          []parsedMessage
+	sessions          []model.Session
+	obsolete          []parsedObsolete
+	compactions       []dshCompactionCandidate
+	compactionSession model.Session
+	statuses          []FileScanStatus
 }
 
 // dshCache 是进程内解析结果缓存：命中时仍返回结果，事务失败可由下一轮重试。

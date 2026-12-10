@@ -69,7 +69,7 @@ func TestF34CollectorCacheAfterPersistFailure(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`); err != nil {
 		t.Fatalf("trigger: %v", err)
 	}
-	if err := persistClientBatch(ctx, usageDB, "dsh", collector.CollectRequest{}, first,
+	if err := persistClientBatch(ctx, nil, usageDB, "dsh", collector.CollectRequest{}, &first,
 		false, collector.RouterCollectResult{}, nil, nil, slog.Default()); err == nil {
 		t.Fatalf("expected persist failure")
 	}
@@ -81,7 +81,7 @@ func TestF34CollectorCacheAfterPersistFailure(t *testing.T) {
 	if err != nil || len(second.Messages) != 1 {
 		t.Fatalf("cached collect: %v / %d", err, len(second.Messages))
 	}
-	if err := persistClientBatch(ctx, usageDB, "dsh", collector.CollectRequest{}, second,
+	if err := persistClientBatch(ctx, nil, usageDB, "dsh", collector.CollectRequest{}, &second,
 		false, collector.RouterCollectResult{}, nil, nil, slog.Default()); err != nil {
 		t.Fatalf("retry persist: %v", err)
 	}

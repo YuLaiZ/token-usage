@@ -63,7 +63,7 @@
 | ZCode | SQLite | `~/.zcode/cli/db/db.sqlite` |
 | Zhipu-AutoClaw | JSONL（全量按文件扫描） | `~/.openclaw-autoclaw/agents` |
 | MiMo Code + MiMo Desktop（共用同一数据库） | SQLite；按 `session.version` 区分产品归属（严格 `desktop-<hash>` → MiMo Desktop，其余全部 → MiMo Code） | `~/.local/share/mimocode/mimocode.db` |
-| DeepSeek Harness (DSH) | 拼接 zstd 帧的 JSONL（全量按文件扫描）；会话 header 带 cwd/parentSession/isSeeded，assistant 记录带四桶 usage；同时读取带完整用量的 `plugin:*` 记录（路由有值时参与归属；插件写入会话日志的用量并入 DSH 总量） | `~/.dsh/sessions` |
+| DeepSeek Harness (DSH) | 拼接 zstd 帧的 JSONL（全量按文件扫描）；会话 header 带 cwd/parentSession/isSeeded，assistant 记录带四桶 usage；同时读取带完整用量的 `plugin:*` 记录（路由有值时参与归属；插件写入会话日志的用量并入 DSH 总量）；读取有效的 `compaction/summary` 记录（上下文压缩摘要；手动 `/compact` 与自动压缩同规则；每条有效摘要单独计一次请求，并入 DSH 总量） | `~/.dsh/sessions` |
 | Antigravity App / CLI / IDE | JSONL transcript（周期全量按文件扫描）+ 伴生 SQLite 原生库（精确模型与耗时） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity-ide` |
 | Gemini CLI | 整文件 JSON 或追加式 JSONL，周期轮询时复用未变化会话的解析结果 | `~/.gemini/tmp` |
 

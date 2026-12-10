@@ -229,7 +229,7 @@ func RunCollect(ctx context.Context, deps *Deps, usageDB *db.DB, log *slog.Logge
 				continue
 			}
 		}
-		if err := persistClientBatch(ctx, usageDB, c.Name(), creq, collected,
+		if err := persistClientBatch(ctx, deps, usageDB, c.Name(), creq, &collected,
 			routerFetched, routerResult, router, agentRoots, log); err != nil {
 			// persistClientBatch 失败后再检查 ctx：若事务因 ctx 取消而失败，
 			// 取消不是采集故障，不调用 RecordErrorsByDate（与读阶段取消语义一致）。
@@ -339,21 +339,22 @@ func claudeAgentRootsFor(deps *Deps, client string) []string {
 // 不推进 cursor。这样下次普通采集或 retry 会幂等重放仍有缺口的区间，而不会被完成状态跳过。
 func persistClientBatch(
 	ctx context.Context,
+	deps *Deps,
 	usageDB *db.DB,
 	client string,
 	req collector.CollectRequest,
-	collected collector.CollectResult,
+	collected *collector.CollectResult,
 	routerFetched bool,
 	routerResult collector.RouterCollectResult,
 	router collector.RouterAdapter,
 	agentRoots []string,
 	log *slog.Logger,
 ) error {
-	mimoRekey, err := buildMimoPersistRekeyPlan(client, collected)
+	mimoRekey, err := buildMimoPersistRekeyPlan(client, *collected)
 	if err != nil {
 		return fmt.Errorf("%s: %w", ui.Bi("prepare mimocode client re-key", "准备 mimocode client 重归属"), err)
 	}
-	wbPlan, err := buildWorkBuddyPersistPlan(client, collected)
+	wbPlan, err := buildWorkBuddyPersistPlan(client, *collected)
 	if err != nil {
 		return fmt.Errorf("%s%w", workBuddyRekeyErrPrefix, err)
 	}
@@ -375,8 +376,17 @@ func persistClientBatch(
 	if err := applyDSHPersistPlan(ctx, tx, collected.DSHObsolete, req.Dates, log); err != nil {
 		return fmt.Errorf("%s: %w", ui.Bi("apply dsh obsolete plan", "应用 dsh 撤销计划"), err)
 	}
-	if len(collected.Messages) > 0 {
-		if _, err := db.UpsertMessages(ctx, tx, collected.Messages); err != nil {
+	messages := collected.Messages
+	if len(collected.DSHCompactions) > 0 {
+		messages = make([]model.Message, 0, len(collected.Messages))
+		for _, message := range collected.Messages {
+			if _, compaction := collected.DSHCompactions[message.ID]; !compaction {
+				messages = append(messages, message)
+			}
+		}
+	}
+	if len(messages) > 0 {
+		if _, err := db.UpsertMessages(ctx, tx, messages); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("save messages", "保存 messages"), err)
 		}
 	}
@@ -384,6 +394,10 @@ func persistClientBatch(
 		if _, err := db.UpsertSessionMeta(ctx, tx, collected.Sessions); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("save session metadata", "保存 session metadata"), err)
 		}
+	}
+	messages, err = persistDSHCompactions(ctx, tx, deps, collected, messages, log)
+	if err != nil {
+		return fmt.Errorf("%s: %w", ui.Bi("persist dsh compactions", "写入 DSH 压缩摘要"), err)
 	}
 	// Cowork 门命中（文件未变）的元数据更新：采集器已在写入前按会话 ID 裁决
 	// 副本来源，这里只把已确认的元数据落到既有会话行（UPDATE-only），并同步
@@ -430,7 +444,7 @@ func persistClientBatch(
 	if client == "antigravity" &&
 		(len(collected.Messages) > 0 || len(collected.Sessions) > 0 || len(collected.SessionRelations) > 0) {
 		fullScan := len(req.Dates) == 0 && req.ChangedFile == ""
-		if err := convergeAntigravityClientsInBatch(ctx, tx, collected, fullScan); err != nil {
+		if err := convergeAntigravityClientsInBatch(ctx, tx, *collected, fullScan); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("converge antigravity clients", "收敛 Antigravity 客户端"), err)
 		}
 	}
@@ -500,7 +514,7 @@ func persistClientBatch(
 	}
 
 	if collected.PartialErr == nil {
-		counts := messageCounts(collected.Messages)
+		counts := messageCounts(messages)
 		for _, date := range datesToMark(req, counts) {
 			if err := db.MarkCollected(ctx, tx, date, client, counts[date]); err != nil {
 				return fmt.Errorf("%s: %w", ui.Bi("update collection_log", "更新 collection_log"), err)
@@ -550,6 +564,7 @@ func persistClientBatch(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%s: %w", ui.Bi("commit write transaction", "提交写事务"), err)
 	}
+	collected.Messages = messages
 	// 回填是预期行为：命中才记 Debug 排查轨迹，与采集完成心跳同级；0 条不打。
 	if backfilled > 0 {
 		log.Debug("router attribution backfilled", "client", client, "count", backfilled)

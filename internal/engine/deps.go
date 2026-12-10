@@ -5,6 +5,8 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 
 	"github.com/YuLaiZ/token-usage/internal/collector"
 	"github.com/YuLaiZ/token-usage/internal/config"
@@ -18,6 +20,21 @@ type Deps struct {
 	cfg        *config.Config
 	collectors []collector.Collector
 	routers    map[string]collector.RouterAdapter // key = router 配置名
+
+	// dshAlertMu 保护 dshCompactionAlerts：Deps 是 collect 命令与守护进程
+	// 装配期各建一次的长生命周期容器，去重状态必须经得起并发采集与
+	// -race 检测；惰性初始化，nil map 不 panic，零值容器同样安全。
+	dshAlertMu          sync.Mutex
+	dshCompactionAlerts map[dshPersistAlertKey]struct{}
+}
+
+// dshPersistAlertKey 是 DSH 摘要落库冲突告警的去重键：同一（id, accepted）
+// 组合在依赖容器生命周期内只 Warn 一次。继承副本每轮写事务都会重放，
+// 不去重会每个轮次刷屏；按 accepted 细分是因为「接受并覆盖」与「仅诊断」
+// 是两个不同的处置结果。
+type dshPersistAlertKey struct {
+	id       string
+	accepted bool
 }
 
 // NewDeps 装配采集依赖。按 router 表名（配置 key）实例化对应 adapter——
@@ -67,6 +84,32 @@ func (d *Deps) RouterFor(clientName string) collector.RouterAdapter {
 		return nil
 	}
 	return d.routers[cc.Router]
+}
+
+// reportDSHCompactionAlert 输出 DSH 摘要落库冲突告警：同一（id, accepted）
+// 组合在依赖容器生命周期内首次 Warn、后续降为 Debug——继承副本每轮写事务
+// 都会重放同一冲突，不去重会每个轮次刷屏；属性字段与首次告警完全一致。
+// deps 为 nil（绕过容器的直连调用）时不去重，保持逐次 Warn 的旧行为。
+func (d *Deps) reportDSHCompactionAlert(log *slog.Logger, key dshPersistAlertKey, message string, attrs ...any) {
+	if d == nil {
+		log.Warn(message, attrs...)
+		return
+	}
+	d.dshAlertMu.Lock()
+	first := false
+	if d.dshCompactionAlerts == nil {
+		d.dshCompactionAlerts = make(map[dshPersistAlertKey]struct{})
+	}
+	if _, seen := d.dshCompactionAlerts[key]; !seen {
+		d.dshCompactionAlerts[key] = struct{}{}
+		first = true
+	}
+	d.dshAlertMu.Unlock()
+	if first {
+		log.Warn(message, attrs...)
+		return
+	}
+	log.Debug(message, attrs...)
 }
 
 // Result 采集结果：匹配/尝试/成功计数与聚合错误

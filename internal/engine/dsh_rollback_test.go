@@ -35,7 +35,7 @@ func TestPersistClientBatchDSHRollbackOnFailure(t *testing.T) {
 		},
 		DSHObsolete: []collector.DSHObsoleteMessage{{ID: "a", SessionID: "s", TS: 1, Date: "2026-10-19"}},
 	}
-	err = persistClientBatch(ctx, usageDB, "dsh", collector.CollectRequest{}, collected,
+	err = persistClientBatch(ctx, nil, usageDB, "dsh", collector.CollectRequest{}, &collected,
 		false, collector.RouterCollectResult{}, nil, nil, slog.Default())
 	if err == nil {
 		t.Fatalf("expected upsert failure")
@@ -55,7 +55,7 @@ func TestPersistClientBatchDSHRollbackOnFailure(t *testing.T) {
 		t.Fatalf("rolled-back new row exists: %v", remaining)
 	}
 
-	if err := persistClientBatch(ctx, usageDB, "dsh", collector.CollectRequest{}, collected,
+	if err := persistClientBatch(ctx, nil, usageDB, "dsh", collector.CollectRequest{}, &collected,
 		false, collector.RouterCollectResult{}, nil, nil, slog.Default()); err != nil {
 		t.Fatalf("retry: %v", err)
 	}

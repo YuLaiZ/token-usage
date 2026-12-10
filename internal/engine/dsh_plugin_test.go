@@ -274,8 +274,8 @@ func TestDSHPluginRowsKeptWhenRecollectHasNoPluginRows(t *testing.T) {
 	}
 
 	// 与 RunCollect 相同的落库路径：persistClientBatch 把这份结果再写一遍。
-	if err := persistClientBatch(context.Background(), usageDB, "dsh", collector.CollectRequest{},
-		collected, false, collector.RouterCollectResult{}, nil, nil, silentLogger()); err != nil {
+	if err := persistClientBatch(context.Background(), nil, usageDB, "dsh", collector.CollectRequest{},
+		&collected, false, collector.RouterCollectResult{}, nil, nil, silentLogger()); err != nil {
 		t.Fatalf("persist no-plugin batch: %v", err)
 	}
 

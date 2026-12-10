@@ -150,6 +150,13 @@ type CollectResult struct {
 	// DSHObsolete 是 DSH 的零值撤销计划（仅 dsh collector 填充）。
 	// engine 在写事务内先按它删除历史行，再 UPSERT 本轮消息。
 	DSHObsolete []DSHObsoleteMessage
+	// DSHCompactions 按消息 ID 提供压缩摘要的归属候选，供写事务与已入库归属比较。
+	DSHCompactions map[string]DSHCompaction
+}
+
+type DSHCompaction struct {
+	Session   model.Session
+	Inherited bool
 }
 
 // DSHObsoleteMessage 是 DSH 零值撤销计划的一条：某 key 曾有非零样本，

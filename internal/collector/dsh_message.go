@@ -100,9 +100,12 @@ type parsedObsolete struct {
 }
 
 type parsedResult struct {
-	Messages []parsedMessage
-	Obsolete []parsedObsolete
-	Sessions []model.Session
+	Messages          []parsedMessage
+	Obsolete          []parsedObsolete
+	Sessions          []model.Session
+	Compactions       []dshCompactionCandidate
+	CompactionSession model.Session
+	CompactionNotes   map[string]int
 	// PluginNotes 是归约带回的插件告警备注,由 Collect 统一输出;
 	// 不进缓存——缓存命中不重解析,也就不再产生告警。
 	PluginNotes []dshPluginNote
@@ -116,7 +119,7 @@ type parsedResult struct {
 //   - 每个槽只产一行；最终非零产 Message，最终 0 且曾非零产 Obsolete，其余不产。
 func buildDSHResult(decoded *dshDecoded) parsedResult {
 	var result parsedResult
-	if decoded == nil || decoded.AllInherited || !decoded.HasUsageEvents {
+	if decoded == nil || !decoded.HasUsageEvents {
 		return result
 	}
 
@@ -140,6 +143,13 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 	var pluginPending []dshPluginPending
 
 	for _, event := range decoded.Events {
+		if event.Type == "compaction/summary" {
+			result.addCompaction(event, decoded.AllInherited || event.Seq <= cut)
+			continue
+		}
+		if decoded.AllInherited {
+			continue
+		}
 		if event.Seq <= cut {
 			if event.Type == "request/context" {
 				route = parseDSHRoute(event.Data, route)
@@ -291,10 +301,9 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 	result.PluginNotes = append(result.PluginNotes,
 		dshPluginAggregatedNotes(routeMissingCounts, dshPluginNoteRouteMissing)...)
 
+	result.CompactionSession = session
 	if !ownUsage && pluginRows == 0 {
-		// 主对话无用量且没有可记录的插件行:不产会话(空壳),也不能把父的会话带出来;
-		// 告警备注仍要带回,只有不完整记录的会话同样要提示。
-		return parsedResult{PluginNotes: result.PluginNotes}
+		return result
 	}
 
 	sort.Slice(result.Messages, func(i, j int) bool {
@@ -328,7 +337,7 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 	}
 	if len(result.Messages) == 0 && len(result.Obsolete) == 0 {
 		// 只有全零 attempt、没有任何可计费样本：不产空会话（first/last 无意义）。
-		return parsedResult{PluginNotes: result.PluginNotes}
+		return result
 	}
 	result.Sessions = append(result.Sessions, session)
 	return result

@@ -203,13 +203,12 @@ func computeDSHCut(events []dshEvent, isSeeded bool) (int64, bool) {
 	return cut, false
 }
 
-// countDSHUsageEvents 统计可能产出用量的槽:成功 message、失败 attempt 与 plugin: 开头的插件用量记录。
-// 只有 attempt、没有最终 message 的会话同样要入库;只有插件记录带用量的会话也不能在入口被跳过。
+// countDSHUsageEvents 识别可能带用量的主对话、插件与压缩摘要事件。
 func countDSHUsageEvents(events []dshEvent) int {
 	count := 0
 	for _, event := range events {
 		if event.Type == "assistant/message" || event.Type == "assistant/attempt" ||
-			strings.HasPrefix(event.Type, "plugin:") {
+			event.Type == "compaction/summary" || strings.HasPrefix(event.Type, "plugin:") {
 			count++
 		}
 	}
