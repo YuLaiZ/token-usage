@@ -210,3 +210,15 @@ type CodexTitleIndexRecord struct {
 	Name              string
 	UpdatedAtUnixNano int64
 }
+
+// AntigravityForkCopy links a metered request to the exact possible source ID.
+// SourceClient is empty when only the historical ledger can supply the source.
+type AntigravityForkCopy struct {
+	Client        string
+	SessionID     string
+	MessageID     string
+	SourceClient  string
+	SourceSession string
+	SourceMessage string
+	Promoted      bool
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -115,6 +116,7 @@ func agyResolveModel(candidate, nativeModel string) string {
 type agyNativeInfo struct {
 	Model     string // agyNativeModel 定稿结果，可能为 ""
 	LatencyMS int64  // first_token + streaming 毫秒和；无法得出则 0
+	CreatedAt time.Time
 }
 
 // agyPBField 是 protobuf 二进制编码中单个字段的解析结果。
@@ -129,6 +131,11 @@ type agyPBField struct {
 // （已废弃的 group）或保留类型 6/7 时停止，返回已解析的前缀字段，绝不
 // panic 或越界。
 func agyPBSplit(b []byte) []agyPBField {
+	fields, _ := agyPBSplitFields(b)
+	return fields
+}
+
+func agyPBSplitFields(b []byte) ([]agyPBField, bool) {
 	var fields []agyPBField
 	pos := 0
 	for pos < len(b) {
@@ -144,13 +151,13 @@ func agyPBSplit(b []byte) []agyPBField {
 		case 0:
 			v, after, ok := agyPBVarint(b, next)
 			if !ok {
-				return fields
+				return fields, false
 			}
 			field.Varint = v
 			pos = after
 		case 1:
 			if next+8 > len(b) {
-				return fields
+				return fields, false
 			}
 			field.Varint = binary.LittleEndian.Uint64(b[next : next+8])
 			pos = next + 8
@@ -158,22 +165,22 @@ func agyPBSplit(b []byte) []agyPBField {
 			size, after, ok := agyPBVarint(b, next)
 			// 用 uint64 比较：损坏数据的超长 size 转 int 会溢出成负数而绕过检查。
 			if !ok || size > uint64(len(b)-after) {
-				return fields
+				return fields, false
 			}
 			field.Bytes = b[after : after+int(size)]
 			pos = after + int(size)
 		case 5:
 			if next+4 > len(b) {
-				return fields
+				return fields, false
 			}
 			field.Varint = uint64(binary.LittleEndian.Uint32(b[next : next+4]))
 			pos = next + 4
 		default:
-			return fields
+			return fields, false
 		}
 		fields = append(fields, field)
 	}
-	return fields
+	return fields, pos == len(b)
 }
 
 // agyPBVarint 从 pos 起解析一个 varint。最多消费 10 字节（64 位上限），
@@ -277,12 +284,29 @@ func agyDecodeGenMetadata(data []byte) (tier, base string, latencyMS int64) {
 	return tier, base, latencyMS
 }
 
+// agyNativeStepCreatedAt decodes the Timestamp in a StepMetadata message.
+func agyNativeStepCreatedAt(data []byte) time.Time {
+	fields, complete := agyPBSplitFields(data)
+	created, ok := agyPBGet(fields, 1, 2)
+	if !complete || !ok {
+		return time.Time{}
+	}
+	stamp, stampComplete := agyPBSplitFields(created.Bytes)
+	seconds, haveSeconds := agyPBGet(stamp, 1, 0)
+	nanos, _ := agyPBGet(stamp, 2, 0)
+	if !stampComplete || !haveSeconds || seconds.Varint == 0 ||
+		seconds.Varint > 253402300799 || nanos.Varint >= uint64(time.Second) {
+		return time.Time{}
+	}
+	return time.Unix(int64(seconds.Varint), int64(nanos.Varint))
+}
+
 // loadAgyNativeInfo 对每个模型请求步查询伴生库：先取 steps 中模型响应步
 // （step_type=15）的 metadata 解出 generation 序号，再取对应 gen_metadata
-// 行解出模型与耗时。查不到的步（无行、解不出 generation、无对应元数据行）
-// 不会出现在返回的 map 中；任一查询出错即整体失败，由调用方按伴生库读取
+// 行解出模型与耗时。总是读取步时间，仅在需要模型或耗时时读取 generation。
+// 任一查询出错即整体失败，由调用方按伴生库读取
 // 失败处理。
-func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int) (map[int]agyNativeInfo, error) {
+func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int, needModelOrLatency bool) (map[int]agyNativeInfo, error) {
 	if db == nil {
 		return nil, errors.New("伴生库连接未初始化")
 	}
@@ -296,6 +320,13 @@ func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int) (map[int
 		}
 		if err != nil {
 			return nil, err
+		}
+		createdAt := agyNativeStepCreatedAt(stepMetadata)
+		if !createdAt.IsZero() {
+			info[stepIdx] = agyNativeInfo{CreatedAt: createdAt}
+		}
+		if !needModelOrLatency {
+			continue
 		}
 		genIdx, ok := agyDecodeGenerationIndex(stepMetadata)
 		if !ok {
@@ -314,6 +345,7 @@ func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int) (map[int
 		info[stepIdx] = agyNativeInfo{
 			Model:     agyNativeModel(tier, base),
 			LatencyMS: latencyMS,
+			CreatedAt: createdAt,
 		}
 	}
 	return info, nil

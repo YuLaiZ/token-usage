@@ -38,16 +38,20 @@ type agySummary struct {
 // 显式记录，侧边提问等没有自己摘要行的会话靠它取得父关系）并入结果：表不存在
 // （旧版库）视为无此来源，读取出错不影响摘要行、经 warnings 返回。
 // 文件不存在 → (nil, nil, nil)（无头运行、ACP 接入或全新环境是常态）；打开或
-// 摘要查询失败 → error（调用方记部分失败并整组冻结该根）。
+// 摘要查询失败 → error（调用方记部分失败并整组冻结该根）。路径已存在但目标
+// 暂不可用时返回告警，允许采集轨迹，但本轮不能以空关系推动侧问迁移。
 func loadAgySummaries(ctx context.Context, root string, busy time.Duration) (map[string]agySummary, []string, error) {
 	dbPath := filepath.Join(root, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	if _, err := os.Lstat(dbPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, nil
 		}
 		return nil, nil, fmt.Errorf("探测会话摘要库失败 %s: %w", dbPath, err)
 	}
 	db, err := openAgySQLiteReadOnly(ctx, dbPath, busy)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, []string{fmt.Sprintf("会话摘要库路径已发现但暂不可用 %s: %v", dbPath, err)}, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -599,14 +603,20 @@ func loadAgySubagents(root string) (map[string]agySubagentDescriptor, []string) 
 // loadAgySideQuestions 遍历 <root>/annotations/*.pbtxt（文件名即父会话 ID），
 // 收集全部侧边提问会话的父关系与标题，以侧问会话 ID 为键。侧边提问没有
 // subagents 描述符，父关系与标题只记在父会话注解里。annotations 目录不存在
-// → 空表；单个注解缺失不告警，读取或解析失败 → 告警并跳过该注解（注解是
-// 可选件，不影响采集）。
+// → 空表；已发现的目录或注解无法读取（含悬空链接）、解析失败 → 告警，
+// 关系视图不完整时仍可采集轨迹，但不能确认侧问关系消失。
 func loadAgySideQuestions(root string) (map[string]agySubagentDescriptor, []string) {
 	out := make(map[string]agySubagentDescriptor)
 	dir := filepath.Join(root, "annotations")
+	if _, err := os.Lstat(dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return out, nil
+		}
+		return out, []string{fmt.Sprintf("探测侧边提问注解目录失败 %s: %v", dir, err)}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return out, nil
+		return out, []string{fmt.Sprintf("读取侧边提问注解目录失败 %s: %v", dir, err)}
 	}
 	var warnings []string
 	for _, entry := range entries {
@@ -617,9 +627,6 @@ func loadAgySideQuestions(root string) (map[string]agySubagentDescriptor, []stri
 		path := filepath.Join(dir, name)
 		data, err := os.ReadFile(path)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
 			warnings = append(warnings, fmt.Sprintf("读取会话注解失败，跳过 %s: %v", path, err))
 			continue
 		}

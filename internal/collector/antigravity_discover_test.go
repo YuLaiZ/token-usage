@@ -563,3 +563,25 @@ func TestAntigravityDiscoverListSessionsEscapingSessionDirSymlink(t *testing.T) 
 		t.Fatalf("越界会话目录软链应产出 warning")
 	}
 }
+
+func TestAntigravityDiscoverCompanionsWithUnavailableDirectory(t *testing.T) {
+	root := t.TempDir()
+	profiles := filepath.Join(root, "profiles")
+	backing := filepath.Join(root, "external")
+	if _, err := agyDiscoverSubDirNames(profiles); err != nil {
+		t.Fatalf("an unused optional directory should be skipped: %v", err)
+	}
+	if err := os.Symlink(backing, profiles); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	if _, err := agyDiscoverSubDirNames(profiles); err == nil {
+		t.Fatal("an unavailable companion directory must not yield an empty discovery result")
+	}
+	if err := os.MkdirAll(filepath.Join(backing, "profile"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := agyDiscoverSubDirNames(profiles)
+	if err != nil || len(got) != 1 || got[0] != "profile" {
+		t.Fatalf("companion directory recovered: profiles=%v error=%v", got, err)
+	}
+}

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/YuLaiZ/token-usage/internal/model"
@@ -221,4 +222,88 @@ func deleteAntigravitySessions(ctx context.Context, q dbtx, ids []string, client
 		stats.SessionsDeleted += n
 	}
 	return nil
+}
+
+// ConvergeAntigravityForks pares only the two exact ledger requests named by a
+// proven fork. Both rows must exist before deleting either one.
+func ConvergeAntigravityForks(ctx context.Context, q dbtx, copies []model.AntigravityForkCopy, dates []string, fullScan bool) (map[AntigravityConvergeTarget]struct{}, error) {
+	removed := make(map[AntigravityConvergeTarget]struct{})
+	for _, copy := range copies {
+		if !isAntigravityConvergeClient(copy.Client) || copy.SessionID == copy.SourceSession {
+			continue
+		}
+		sourceClient, err := matchAntigravityForkSource(ctx, q, copy, dates)
+		if err != nil {
+			return nil, err
+		}
+		if sourceClient == "" {
+			continue
+		}
+		loser := AntigravityConvergeTarget{ID: copy.MessageID, TargetClient: copy.Client}
+		session := copy.SessionID
+		move := copy.Promoted && fullScan
+		if move {
+			loser = AntigravityConvergeTarget{ID: copy.SourceMessage, TargetClient: sourceClient}
+			session = copy.SourceSession
+		}
+		if _, err := q.ExecContext(ctx, `DELETE FROM messages WHERE client = ? AND id = ? AND session_id = ?`,
+			loser.TargetClient, loser.ID, session); err != nil {
+			return nil, err
+		}
+		removed[loser] = struct{}{}
+		if move {
+			if err := deletePromotedSideQuestionIfEmpty(ctx, q, sourceClient, session); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return removed, nil
+}
+
+func matchAntigravityForkSource(ctx context.Context, q dbtx, copy model.AntigravityForkCopy, dates []string) (string, error) {
+	// A source without a live winner must match uniquely across the three clients.
+	// When a winner exists, the earlier cross-client convergence made it authoritative.
+	const query = `
+		SELECT source.client, target.date,
+		       source.ts = target.ts AND source.date = target.date AND source.model = target.model
+		       AND source.input_tokens = target.input_tokens AND source.fresh_input_tokens = target.fresh_input_tokens
+		       AND source.output_tokens = target.output_tokens AND source.cache_read_tokens = target.cache_read_tokens
+		       AND source.cache_create_tokens = target.cache_create_tokens AND source.reasoning_tokens = target.reasoning_tokens
+		       AND source.total_tokens = target.total_tokens
+		FROM messages AS target
+		JOIN messages AS source ON source.id = ? AND source.session_id = ?
+		WHERE target.client = ? AND target.id = ? AND target.session_id = ?
+		  AND (? = '' OR source.client = ?)
+		  AND source.client IN (?, ?, ?)
+		LIMIT 2`
+	rows, err := q.QueryContext(ctx, query, copy.SourceMessage, copy.SourceSession,
+		copy.Client, copy.MessageID, copy.SessionID, copy.SourceClient, copy.SourceClient,
+		model.ClientAntigravityApp, model.ClientAntigravityCLI, model.ClientAntigravityIDE)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return "", rows.Err()
+	}
+	var client, date string
+	var sameUsage bool
+	if err := rows.Scan(&client, &date, &sameUsage); err != nil {
+		return "", err
+	}
+	if rows.Next() || !sameUsage || (len(dates) > 0 && !slices.Contains(dates, date)) {
+		return "", nil
+	}
+	return client, rows.Err()
+}
+
+func deletePromotedSideQuestionIfEmpty(ctx context.Context, q dbtx, client, id string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM sessions WHERE client = ? AND id = ?
+		AND NOT EXISTS (SELECT 1 FROM messages WHERE client = ? AND session_id = ?)
+		AND NOT EXISTS (SELECT 1 FROM sessions WHERE client IN (?, ?, ?) AND (agent_parent_id = ? OR parent_id = ?))
+		AND NOT EXISTS (SELECT 1 FROM messages WHERE client IN (?, ?, ?) AND agent_parent_id = ?)`,
+		client, id, client, id,
+		model.ClientAntigravityApp, model.ClientAntigravityCLI, model.ClientAntigravityIDE, id, id,
+		model.ClientAntigravityApp, model.ClientAntigravityCLI, model.ClientAntigravityIDE, id)
+	return err
 }

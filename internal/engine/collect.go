@@ -447,6 +447,22 @@ func persistClientBatch(
 		if err := convergeAntigravityClientsInBatch(ctx, tx, *collected, fullScan); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("converge antigravity clients", "收敛 Antigravity 客户端"), err)
 		}
+		if len(collected.AntigravityForkCopies) > 0 {
+			removed, err := db.ConvergeAntigravityForks(ctx, tx, collected.AntigravityForkCopies, req.Dates, fullScan)
+			if err != nil {
+				return fmt.Errorf("%s: %w", ui.Bi("converge antigravity forks", "收敛 Antigravity 派生会话副本"), err)
+			}
+			if len(removed) > 0 {
+				kept := make([]model.Message, 0, len(messages))
+				for _, message := range messages {
+					key := db.AntigravityConvergeTarget{ID: message.ID, TargetClient: message.Client}
+					if _, deleted := removed[key]; !deleted {
+						kept = append(kept, message)
+					}
+				}
+				messages = kept
+			}
+		}
 	}
 	if err := mimoRekey.finish(ctx, tx); err != nil {
 		return fmt.Errorf("%s: %w", ui.Bi("finish mimocode client re-key", "完成 mimocode client 重归属"), err)

@@ -109,10 +109,11 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 	}
 
 	var (
-		result  CollectResult
-		errs    []error
-		tainted = make(map[string]bool)
-		warned  = make(map[string]bool)
+		result                  CollectResult
+		errs                    []error
+		tainted                 = make(map[string]bool)
+		warned                  = make(map[string]bool)
+		forkDiscoveryIncomplete bool
 	)
 
 	// 阶段一：逐根枚举与元数据加载。摘要库故障冻结该根的会话，
@@ -137,30 +138,21 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 			logger.Warn("antigravity 发现告警", "warning", w)
 		}
 
-		var summaries map[string]agySummary
-		var summaryErr error
-		summaryPath := filepath.Join(root.Path, "conversation_summaries.db")
-		if _, serr := os.Stat(summaryPath); serr != nil {
-			if !errors.Is(serr, fs.ErrNotExist) {
-				summaryErr = fmt.Errorf("探测会话摘要库失败（根 %s）: %w", root.Path, serr)
+		summaries, summaryWarnings, summaryErr := loadAgySummaries(ctx, root.Path, externalBusyTimeout)
+		forkDiscoveryIncomplete = forkDiscoveryIncomplete || len(summaryWarnings) > 0
+		for _, w := range summaryWarnings {
+			if warned[w] {
+				continue
 			}
-		} else if loaded, summaryWarnings, lerr := loadAgySummaries(ctx, root.Path, externalBusyTimeout); lerr != nil {
-			summaryErr = fmt.Errorf("读取会话摘要库失败（根 %s）: %w", root.Path, lerr)
-		} else if loaded != nil {
-			summaries = loaded
-			for _, w := range summaryWarnings {
-				if warned[w] {
-					continue
-				}
-				warned[w] = true
-				logger.Warn("antigravity 摘要库父关系告警", "warning", w)
-			}
+			warned[w] = true
+			logger.Warn("antigravity 摘要库关系告警", "warning", w)
 		}
 
 		subagents, subWarnings := loadAgySubagents(root.Path)
 		// 侧边提问（Side Question）没有子代理描述符，父关系与标题只记在父会话
 		// 注解里；并入同一张表，已有子代理描述符的会话不被覆盖。
 		sideQuestions, sideWarnings := loadAgySideQuestions(root.Path)
+		forkDiscoveryIncomplete = forkDiscoveryIncomplete || len(sideWarnings) > 0
 		for id, question := range sideQuestions {
 			if _, ok := subagents[id]; !ok {
 				subagents[id] = question
@@ -181,10 +173,11 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 			logger.Warn("antigravity 侧边提问注解告警", "warning", w)
 		}
 		if summaryErr != nil {
+			forkDiscoveryIncomplete = true
 			for _, id := range ids {
 				tainted[id] = true
 			}
-			errs = append(errs, summaryErr)
+			errs = append(errs, fmt.Errorf("读取会话摘要库失败（根 %s）: %w", root.Path, summaryErr))
 			states = append(states, agyCollectRootState{root: root, subagents: subagents})
 			continue
 		}
@@ -399,6 +392,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 	// 阶段五：赢家定稿（原生增强只对赢家做），并按双指纹准入缓存。
 	finalized := make(map[string][]agyEnhancedStep, len(winnerOrder))
 	spans := make(map[string][2]int64, len(winnerOrder))
+	forks := make(map[string]agyForkMetadata)
 	for _, id := range winnerOrder {
 		if frozen[id] {
 			continue
@@ -408,25 +402,32 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 			// 缓存命中副本已是定稿结果，直接进入产出。
 			finalized[id] = cp.entry.steps
 			spans[id] = [2]int64{cp.entry.firstTS, cp.entry.lastTS}
+			if cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath) &&
+				cp.nativeSig == agyNativeDBSignature(cp.convDB) {
+				forks[id] = cp.entry.fork
+			}
 			continue
 		}
 		if cp.parsed == nil {
 			continue
 		}
-		steps, nativeReadFailed := c.agyEnhanceSteps(ctx, &cp, logger)
+		steps, fork, nativeReadFailed := c.agyEnhanceSteps(ctx, &cp, logger)
 		finalized[id] = steps
 		spans[id] = [2]int64{cp.parsed.FirstTS, cp.parsed.LastTS}
 		// 缓存准入：文件读前读后一致、解析完整、无悬空步、伴生库读取无故障
 		// （命中基础解析缓存时已满足轨迹干净条件），且伴生库指纹读前读后
 		// 一致，避免把旧结果绑定到本轮刚写入的库版本。
 		transcriptClean := cp.fromParsedCache ||
-			(cp.before == cp.after && fsident.Valid(cp.before) &&
+			(cp.before == cp.after &&
 				cp.status.Err == nil && cp.status.BadLines == 0 && cp.status.OversizedLines == 0 &&
 				cp.status.TrailingNewline && !cp.parsed.HasRunning)
-		if transcriptClean && !nativeReadFailed && cp.nativeSig == agyNativeDBSignature(cp.convDB) {
+		if transcriptClean && !nativeReadFailed && cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath) &&
+			cp.nativeSig == agyNativeDBSignature(cp.convDB) {
+			forks[id] = fork
 			c.cache.put(cp.file.TranscriptPath, agyCacheEntry{
 				transcriptSnap: cp.before,
 				nativeSig:      cp.nativeSig,
+				fork:           fork,
 				steps:          steps,
 				firstTS:        cp.parsed.FirstTS,
 				lastTS:         cp.parsed.LastTS,
@@ -461,6 +462,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 		}
 	}
 
+	indexedForkSources := make(map[string]map[string]*agyEnhancedStep)
 	for _, id := range winnerOrder {
 		if frozen[id] {
 			continue
@@ -500,6 +502,34 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 		}
 		title := agyMetaResolveTitle(summary, sub, parent != "", annotationTitle, firstPrompt)
 
+		fork := forks[id]
+		var origin agyForkOrigin
+		if source := fork.source; source.sessionID != "" {
+			if sourceWinner, ok := winners[source.sessionID]; ok {
+				proof, stable := forks[source.sessionID]
+				origin.transcriptOnly = stable && !sourceWinner.nativeSig.Exists && agyPathAbsent(sourceWinner.convDB)
+				matchesNative := proof.trajectoryID == source.trajectoryID && proof.kind == source.kind
+				if matchesNative || origin.transcriptOnly {
+					origin.client = sourceWinner.root.Client
+					origin.steps = indexedForkSources[source.sessionID]
+					if origin.steps == nil {
+						sourceSteps := finalized[source.sessionID]
+						origin.steps = make(map[string]*agyEnhancedStep, len(sourceSteps))
+						for i := range sourceSteps {
+							origin.steps[sourceSteps[i].MessageID] = &sourceSteps[i]
+						}
+						indexedForkSources[source.sessionID] = origin.steps
+					}
+				} else {
+					fork = agyForkMetadata{}
+				}
+			} else if !forkDiscoveryIncomplete && !isFrozen(source.sessionID, false) && agyForkSourceAbsent(states, source.sessionID) {
+				origin.promoted = source.kind == 22
+			} else {
+				fork = agyForkMetadata{}
+			}
+		}
+
 		var hit []model.Message
 		for _, step := range steps {
 			date := agyTsMsToDate(step.TS)
@@ -527,6 +557,9 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 				Project:           project,
 			}
 			hit = append(hit, msg)
+			if copy, ok := fork.copyForStep(step, msg.Client, id, origin); ok {
+				result.AntigravityForkCopies = append(result.AntigravityForkCopies, copy)
+			}
 		}
 		if len(hit) > 0 {
 			result.Messages = append(result.Messages, hit...)
@@ -654,15 +687,15 @@ func agyCollectCandidateModel(step agyStep) string {
 }
 
 // agyEnhanceSteps 对一份待定稿副本完成模型与耗时定稿：按需打开伴生库读取
-// 原生模型与精确耗时，伴生库读取失败时回退防回退记忆。第二个返回值报告
+// 原生模型、精确耗时和派生依据。伴生库读取失败时回退防回退记忆，最后一个返回值报告
 // 伴生库读取故障（缺失不算）：本轮不得写缓存推进指纹，防止把故障态结果
 // 固化到缓存。
-func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyCollectCopy, logger *slog.Logger) ([]agyEnhancedStep, bool) {
+func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyCollectCopy, logger *slog.Logger) ([]agyEnhancedStep, agyForkMetadata, bool) {
 	parsed := cp.parsed
 	steps := make([]agyEnhancedStep, 0, len(parsed.Steps))
 	candidates := make([]string, len(parsed.Steps))
 	aliveMsgID := make(map[int]string)
-	needNative := false
+	needModelOrLatency := false
 	for i, step := range parsed.Steps {
 		candidates[i] = agyCollectCandidateModel(step)
 		if step.Pruned {
@@ -671,13 +704,15 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 		aliveMsgID[step.StepIndex] = step.MessageID
 		if candidates[i] == "" || agyIsOrchestratorMode(candidates[i]) ||
 			agyIsWorkerPlaceholder(candidates[i]) || step.Status == "DONE" {
-			needNative = true
+			needModelOrLatency = true
 		}
 	}
 
 	infos := map[int]agyNativeInfo{}
 	nativeReadFailed := false
-	if needNative {
+	forkReadFailed := false
+	var fork agyForkMetadata
+	if len(parsed.Steps) > 0 {
 		if _, err := os.Stat(cp.convDB); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				// 无头运行或全新会话没有伴生库：正常态，不算故障。
@@ -704,8 +739,15 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 				idxs = append(idxs, idx)
 			}
 			sort.Ints(idxs)
-			loaded, lerr := loadAgyNativeInfo(ctx, db, idxs)
+			// Even a metered ERROR with a known model can need native time to confirm a fork copy.
+			loaded, lerr := loadAgyNativeInfo(ctx, db, idxs, needModelOrLatency)
+			var forkErr error
+			fork, forkErr = loadAgyForkMetadata(ctx, db, cp.file.ID)
 			_ = db.Close()
+			if forkErr != nil {
+				forkReadFailed = true
+				logger.Debug("antigravity 伴生库派生关系读取失败", "path", cp.convDB, "error", forkErr)
+			}
 			if lerr != nil {
 				nativeReadFailed = true
 				logger.Debug("antigravity 伴生库查询失败", "path", cp.convDB, "error", lerr)
@@ -733,6 +775,7 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 			es.DurationMS = 0
 		} else {
 			info := infos[step.StepIndex]
+			es.NativeCreatedAt = info.CreatedAt
 			if nativeReadFailed {
 				if memo, ok := c.cache.memoGet(cp.file.TranscriptPath, step.MessageID); ok {
 					info = agyNativeInfo{Model: memo.model, LatencyMS: memo.latencyMS}
@@ -745,5 +788,5 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 		}
 		steps = append(steps, es)
 	}
-	return steps, nativeReadFailed
+	return steps, fork, nativeReadFailed || forkReadFailed
 }

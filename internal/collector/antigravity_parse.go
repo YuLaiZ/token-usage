@@ -48,6 +48,10 @@ type agyStep struct {
 	Status string
 	// TS 同一请求所有有效计费行中最早的 created_at（Unix 毫秒）。
 	TS int64
+	// The first metered line supplies the request's original timestamp and wire identity.
+	FirstCreatedAt     time.Time
+	FirstCreatedBefore time.Time
+	FirstLineDigest    [sha256.Size]byte
 	// LineModel 行内 model 原文（可能为空）。
 	LineModel string
 	// InheritedModel 前序 Model Selection 设置解析出的模型原文（同纪元内
@@ -427,6 +431,9 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 		prior := branchResponses[idx]
 		id := prior.MessageID
 		if id == "" {
+			prior.FirstCreatedAt = createdAt
+			prior.FirstCreatedBefore = agyCreatedBefore(ln.CreatedAt, createdAt)
+			prior.FirstLineDigest = sha256.Sum256(line)
 			slot := fmt.Sprintf("%s:step:%d", conversationID, idx)
 			if epoch >= 1 {
 				slot = fmt.Sprintf("%s:rewind:%d:step:%d", conversationID, epoch, idx)
@@ -442,19 +449,22 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 			tsMs = min(prior.TS, tsMs)
 		}
 		branchResponses[idx] = agyStep{
-			MessageID:        id,
-			Epoch:            epoch,
-			StepIndex:        idx,
-			Status:           ln.Status,
-			TS:               tsMs,
-			LineModel:        ln.Model,
-			InheritedModel:   inherited,
-			InputTokens:      ln.InputTokens,
-			OutputTokens:     ln.OutputTokens,
-			CacheReadTokens:  ln.CacheReadTokens,
-			CacheWriteTokens: ln.CacheWriteTokens,
-			ReasoningTokens:  ln.ReasoningTokens,
-			TotalTokens:      total,
+			MessageID:          id,
+			FirstCreatedAt:     prior.FirstCreatedAt,
+			FirstCreatedBefore: prior.FirstCreatedBefore,
+			FirstLineDigest:    prior.FirstLineDigest,
+			Epoch:              epoch,
+			StepIndex:          idx,
+			Status:             ln.Status,
+			TS:                 tsMs,
+			LineModel:          ln.Model,
+			InheritedModel:     inherited,
+			InputTokens:        ln.InputTokens,
+			OutputTokens:       ln.OutputTokens,
+			CacheReadTokens:    ln.CacheReadTokens,
+			CacheWriteTokens:   ln.CacheWriteTokens,
+			ReasoningTokens:    ln.ReasoningTokens,
+			TotalTokens:        total,
 		}
 	}
 

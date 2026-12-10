@@ -545,7 +545,7 @@ func TestAntigravityNativeLoadNativeInfo(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	got, err := loadAgyNativeInfo(ctx, db, []int{1, 2, 3, 9})
+	got, err := loadAgyNativeInfo(ctx, db, []int{1, 2, 3, 9}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,19 +567,19 @@ func TestAntigravityNativeLoadNativeInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer empty.Close()
-	if _, err := loadAgyNativeInfo(ctx, empty, []int{1}); err == nil {
+	if _, err := loadAgyNativeInfo(ctx, empty, []int{1}, true); err == nil {
 		t.Fatal("steps 表不存在时应返回 error")
 	}
 
 	// db 为 nil → error。
-	if _, err := loadAgyNativeInfo(ctx, nil, []int{1}); err == nil {
+	if _, err := loadAgyNativeInfo(ctx, nil, []int{1}, true); err == nil {
 		t.Fatal("db 为 nil 时应返回 error")
 	}
 
 	// ctx 已取消 → error。
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := loadAgyNativeInfo(canceled, db, []int{1}); err == nil {
+	if _, err := loadAgyNativeInfo(canceled, db, []int{1}, true); err == nil {
 		t.Fatal("ctx 已取消时应返回 error")
 	}
 }

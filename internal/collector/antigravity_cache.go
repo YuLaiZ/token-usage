@@ -2,6 +2,7 @@ package collector
 
 import (
 	"sync"
+	"time"
 
 	"github.com/YuLaiZ/token-usage/internal/fsident"
 	"github.com/YuLaiZ/token-usage/internal/model"
@@ -19,8 +20,9 @@ type agyNativeMemo struct {
 // 最终落库的模型 ID 与估算时长。
 type agyEnhancedStep struct {
 	agyStep
-	Model      string
-	DurationMS int64
+	Model           string
+	DurationMS      int64
+	NativeCreatedAt time.Time
 }
 
 // agyCacheEntry 一份轨迹文件的完整定稿结果，按「轨迹文件快照 + 伴生库指纹」
@@ -28,7 +30,8 @@ type agyEnhancedStep struct {
 type agyCacheEntry struct {
 	transcriptSnap model.FileSnapshot // 轨迹文件快照
 	nativeSig      agyNativeDBSig     // 读前读后一致的伴生库指纹
-	steps          []agyEnhancedStep  // 已定稿的全部步
+	fork           agyForkMetadata
+	steps          []agyEnhancedStep // 已定稿的全部步
 	firstTS        int64
 	lastTS         int64
 	firstPrompt    string

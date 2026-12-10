@@ -917,3 +917,74 @@ func TestAntigravityMetaSubagentsEscapingSessionDirSymlink(t *testing.T) {
 		t.Fatal("越界软链目录应产出 warning")
 	}
 }
+
+func TestAntigravityUnavailableRelationshipLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links may require elevated privileges")
+	}
+	for _, name := range []string{"conversation_summaries.db", "annotations", "annotations/parent.pbtxt"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "offline"), path); err != nil {
+				t.Fatal(err)
+			}
+			var warnings []string
+			if name == "conversation_summaries.db" {
+				var err error
+				_, warnings, err = loadAgySummaries(context.Background(), root, time.Millisecond)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				_, warnings = loadAgySideQuestions(root)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], path) {
+				t.Fatalf("unavailable link %s: warnings=%v, want one warning for this path", path, warnings)
+			}
+		})
+	}
+}
+
+func TestAntigravityForkSourceAbsenceRequiresAvailableDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links may require elevated privileges")
+	}
+	for _, name := range []string{"root", "brain", "conversations", "parent_of_root"} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			root := filepath.Join(parent, "root")
+			path := filepath.Join(root, name)
+			switch name {
+			case "root":
+				path = root
+			case "parent_of_root":
+				path = filepath.Join(parent, "linked")
+				root = filepath.Join(path, "nested", "root")
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			states := []agyCollectRootState{{root: agyRoot{Path: root}}}
+			if !agyForkSourceAbsent(states, "source") {
+				t.Fatal("a genuinely absent path should not block confirmation")
+			}
+			backing := filepath.Join(parent, "offline")
+			if err := os.Symlink(backing, path); err != nil {
+				t.Fatal(err)
+			}
+			if agyForkSourceAbsent(states, "source") {
+				t.Fatal("an unavailable directory is not proof the source disappeared")
+			}
+			if err := os.Mkdir(backing, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if !agyForkSourceAbsent(states, "source") {
+				t.Fatal("confirmation should resume after the directory comes back")
+			}
+		})
+	}
+}

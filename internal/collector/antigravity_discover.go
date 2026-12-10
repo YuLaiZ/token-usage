@@ -167,11 +167,31 @@ func agyDiscoverT3Homes(home string) []string {
 	return homes
 }
 
+// Lstat reports a missing child both when it is absent and when an ancestor
+// is a dangling symbolic link. Check up to the first reachable directory.
+func agyPathAbsent(path string) bool {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err == nil {
+			return info.IsDir()
+		}
+		if !errors.Is(err, os.ErrNotExist) || dir == filepath.Dir(dir) {
+			return false
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+}
+
 // agyDiscoverSubDirNames 枚举直接子目录。不存在表示未安装；枚举故障时无法
 // 确认该根是否含有更完整的副本，必须交给调用方中止本轮裁决。
 func agyDiscoverSubDirNames(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && agyPathAbsent(dir) {
 		return nil, nil
 	}
 	if err != nil {
