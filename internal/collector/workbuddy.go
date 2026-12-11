@@ -50,6 +50,7 @@ const WorkBuddyMetadataErrPrefix = "workbuddy metadata failed:"
 // db 路径未配置、打开、读取或必要列缺失时本轮整体失败（不沿用历史「title
 // 装饰字段失败仍采 token」的降级）；单会话元数据未命中或无效时该会话暂缓
 // （消息与计划都不产出、经 PartialErr 报告保留重试），其他成功会话正常落库。
+// 源库已标记删除且 JSONL 为零字节的残留可直接跳过。
 // req.ChangedFile 非空时只扫描该文件；无日期、无 ChangedFile 请求的计划覆盖
 // 全部有效元数据会话（含仅历史库数据的会话，供 engine 刷新历史归属）。
 func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, logger *slog.Logger) (CollectResult, error) {
@@ -87,7 +88,7 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 	if err != nil {
 		return CollectResult{}, fmt.Errorf("%s打开源库失败: %w", WorkBuddyMetadataErrPrefix, err)
 	}
-	metaMap, err := queryWorkBuddyMetadata(ctx, metaDB)
+	metaMap, deletedIDs, err := queryWorkBuddyMetadata(ctx, metaDB)
 	metaDB.Close()
 	if err != nil {
 		return CollectResult{}, fmt.Errorf("%s%w", WorkBuddyMetadataErrPrefix, err)
@@ -163,7 +164,8 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 			result.FileStatuses = append(result.FileStatuses, FileScanStatus{Path: file, Skipped: true, Before: before})
 			continue
 		}
-		messages, fileCwd, status, err := parseWorkBuddyJSONLContext(ctx, file, logger)
+		messages, fileCwd, parsed, err := parseWorkBuddyJSONLContext(ctx, file, logger)
+		status := parsed.FileScanStatus
 		status.Before = before
 		status.After = fsident.SnapshotOfFile(file)
 		if err != nil {
@@ -189,6 +191,12 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 			// 文件级失败：该文件不得推进跳过门（消息已读但未完整产出）。
 			status.Err = err
 			result.FileStatuses = append(result.FileStatuses, status)
+			continue
+		}
+
+		// 删除标记取自本轮元数据快照。空文件无需补采；不写入文件跳过门，
+		// 让下一轮仍按源库当时的会话状态判断。
+		if _, deleted := deletedIDs[fileSessionID]; deleted && parsed.empty {
 			continue
 		}
 
@@ -362,10 +370,10 @@ type workbuddySessionMeta struct {
 	expertID     string
 }
 
-// queryWorkBuddyMetadata 在源库只读读取全部有效会话元组（同一快照供所有判定
-// 与校正使用）。必要列缺失（旧 schema）由查询错误自然覆盖，调用方整轮失败。
-// 重复 id 元数据按异常报告，不进入计划。
-func queryWorkBuddyMetadata(ctx context.Context, db *sql.DB) (map[string]workbuddySessionMeta, error) {
+// queryWorkBuddyMetadata 从同一只读快照读取有效元数据和已删除会话 ID。
+// 没有 ID 的已删除行无法关联文件，查询时跳过。
+// 只有有效元数据参与归属计划，重复的有效 ID 或缺少必要列会使本轮失败。
+func queryWorkBuddyMetadata(ctx context.Context, db *sql.DB) (map[string]workbuddySessionMeta, map[string]struct{}, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT id,
 		       COALESCE(custom_title, ''),
@@ -373,35 +381,42 @@ func queryWorkBuddyMetadata(ctx context.Context, db *sql.DB) (map[string]workbud
 		       COALESCE(cwd, ''),
 		       COALESCE(source_mode, ''),
 		       COALESCE(mode, ''),
-		       is_playground,
-		       COALESCE(expert_id, '')
+		       CASE WHEN deleted_at IS NULL THEN is_playground END,
+		       COALESCE(expert_id, ''),
+		       deleted_at IS NOT NULL
 		FROM sessions
-		WHERE deleted_at IS NULL
+		WHERE deleted_at IS NULL OR (id IS NOT NULL AND id <> '')
 		ORDER BY id
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("查询 workbuddy sessions 元数据失败: %w", err)
+		return nil, nil, fmt.Errorf("查询 workbuddy sessions 元数据失败: %w", err)
 	}
 	defer rows.Close()
 
 	metas := make(map[string]workbuddySessionMeta)
+	deletedIDs := make(map[string]struct{})
 	for rows.Next() {
 		var m workbuddySessionMeta
 		var playground sql.NullInt64
+		var deleted bool
 		if err := rows.Scan(&m.id, &m.customTitle, &m.title, &m.cwd,
-			&m.sourceMode, &m.mode, &playground, &m.expertID); err != nil {
-			return nil, fmt.Errorf("扫描 workbuddy sessions 元数据失败: %w", err)
+			&m.sourceMode, &m.mode, &playground, &m.expertID, &deleted); err != nil {
+			return nil, nil, fmt.Errorf("扫描 workbuddy sessions 元数据失败: %w", err)
 		}
 		if m.id == "" {
-			return nil, fmt.Errorf("workbuddy sessions 元数据存在空 id 行")
+			return nil, nil, fmt.Errorf("workbuddy sessions 元数据存在空 id 行")
+		}
+		if deleted {
+			deletedIDs[m.id] = struct{}{}
+			continue
 		}
 		if _, dup := metas[m.id]; dup {
-			return nil, fmt.Errorf("workbuddy sessions 元数据重复 id: %s", m.id)
+			return nil, nil, fmt.Errorf("workbuddy sessions 元数据重复 id: %s", m.id)
 		}
 		m.playground, m.playgroundOK = playground.Int64, playground.Valid
 		metas[m.id] = m
 	}
-	return metas, rows.Err()
+	return metas, deletedIDs, rows.Err()
 }
 
 // expandWorkBuddyHomePath 把 "~" 与 "~/"（Windows 上也接受 "~\"）展开到主目录；
@@ -622,8 +637,13 @@ type workbuddyParsedMessage struct {
 }
 
 // parseWorkBuddyJSONL 解析 WorkBuddy JSONL，提取「带 usage 的 assistant 消息」
-func parseWorkBuddyJSONL(path string, logger *slog.Logger) ([]workbuddyParsedMessage, string, FileScanStatus, error) {
+func parseWorkBuddyJSONL(path string, logger *slog.Logger) ([]workbuddyParsedMessage, string, workBuddyFileStatus, error) {
 	return parseWorkBuddyJSONLContext(context.Background(), path, logger)
+}
+
+type workBuddyFileStatus struct {
+	FileScanStatus
+	empty bool
 }
 
 // parseWorkBuddyJSONLContext 解析 WorkBuddy JSONL，提取「带 usage 的 assistant
@@ -631,8 +651,8 @@ func parseWorkBuddyJSONL(path string, logger *slog.Logger) ([]workbuddyParsedMes
 // （非 assistant、无 usage）之前，任何原生 JSON 行的 cwd 都参与；消息自身的
 // directory 仍保留各自原值。返回的 FileScanStatus 已填 Path/BadLines/FirstBad*/
 // TrailingNewline（Before/After 快照与 Err 由 Collect 层补充）。
-func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.Logger) ([]workbuddyParsedMessage, string, FileScanStatus, error) {
-	var status FileScanStatus
+func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.Logger) ([]workbuddyParsedMessage, string, workBuddyFileStatus, error) {
+	var status workBuddyFileStatus
 	status.Path = path
 	fileCwd := ""
 	if ctx == nil {
@@ -724,6 +744,7 @@ func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.L
 	// 尾行未以 \n 终结：可能仍在写，不得视为完整采集。
 	if fi, serr := f.Stat(); serr == nil {
 		outcome.trailingNewline = tailHasNewline(f, fi.Size())
+		status.empty = it.LineNo() == 0 && fi.Size() == 0
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fileCwd, status, err
@@ -732,7 +753,7 @@ func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.L
 		logger.Debug("WorkBuddy JSONL line parse failed, skipped",
 			"file", path, "count", outcome.badLines, "first_line", outcome.firstBadLine, "error", outcome.firstBadErr)
 	}
-	outcome.fillStatus(&status)
+	outcome.fillStatus(&status.FileScanStatus)
 	return messages, fileCwd, status, nil
 }
 

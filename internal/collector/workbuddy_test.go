@@ -367,12 +367,15 @@ func TestQueryWorkBuddyMetadata(t *testing.T) {
 	}
 	defer dbh.Close()
 
-	metas, err := queryWorkBuddyMetadata(context.Background(), dbh)
+	metas, deletedIDs, err := queryWorkBuddyMetadata(context.Background(), dbh)
 	if err != nil {
 		t.Fatalf("queryWorkBuddyMetadata failed: %v", err)
 	}
 	if _, exists := metas["sess-del"]; exists {
 		t.Error("deleted session should be excluded")
+	}
+	if _, exists := deletedIDs["sess-del"]; !exists || len(deletedIDs) != 1 {
+		t.Errorf("deleted session IDs = %v, want only sess-del", deletedIDs)
 	}
 	if metas["sess-002"].customTitle != "自定义标题" || metas["sess-002"].title != "AI标题2" {
 		t.Errorf("sess-002 = %+v, want custom_title 与 title 各自独立读取", metas["sess-002"])
@@ -386,6 +389,50 @@ func TestQueryWorkBuddyMetadata(t *testing.T) {
 	}
 	if len(metas) != 3 {
 		t.Errorf("expected 3 metas, got %d", len(metas))
+	}
+}
+
+func TestQueryWorkBuddyMetadata_DeletedRowWithoutID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   any
+	}{
+		{name: "NULL"},
+		{name: "空字符串", id: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := writeWorkBuddyMetaDB(t, t.TempDir(),
+				workbuddyMetaRow{id: "active"},
+				workbuddyMetaRow{id: "deleted", deleted: true},
+			)
+			dbh, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dbh.Close()
+			if _, err := dbh.Exec(`INSERT INTO sessions (id, user_id, created_at, updated_at, deleted_at)
+				VALUES (?, 'u', 1, 1, 1)`, tc.id); err != nil {
+				t.Fatal(err)
+			}
+
+			metas, deletedIDs, err := queryWorkBuddyMetadata(context.Background(), dbh)
+			if err != nil {
+				t.Fatalf("无 ID 的已删除行不应阻断采集: %v", err)
+			}
+			if metas["active"].id != "active" || len(metas) != 1 {
+				t.Fatalf("有效会话元数据 = %v，预期仅包含 active", metas)
+			}
+			if _, ok := deletedIDs["deleted"]; !ok || len(deletedIDs) != 1 {
+				t.Fatalf("已删除会话 ID = %v，预期仅包含 deleted", deletedIDs)
+			}
+
+			if _, err := dbh.Exec(`UPDATE sessions SET deleted_at = NULL WHERE id IS ?`, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := queryWorkBuddyMetadata(context.Background(), dbh); err == nil {
+				t.Fatal("无 ID 的未删除行应继续报错")
+			}
+		})
 	}
 }
 
@@ -1231,6 +1278,57 @@ func TestWorkBuddy_ExpertClientEncoding(t *testing.T) {
 	}
 	if result.WorkBuddyPlans[0].Client != wantClient {
 		t.Errorf("计划 client = %q, want %q", result.WorkBuddyPlans[0].Client, wantClient)
+	}
+}
+
+func TestWorkBuddy_DeletedEmptyJSONL(t *testing.T) {
+	jsonl := usageLine(wbTS(2025, 6, 8), "m", 100, 50, 0) + "\n"
+	for _, tc := range []struct {
+		name      string
+		deleted   bool
+		content   string
+		wantError bool
+	}{
+		{name: "已删除的空文件", deleted: true},
+		{name: "已删除但仍有用量", deleted: true, content: jsonl, wantError: true},
+		{name: "已删除但仍有内容", deleted: true, content: "\n", wantError: true},
+		{name: "未登记的空文件", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metas := defaultWBMetas("active")
+			if tc.deleted {
+				metas = append(metas, workbuddyMetaRow{id: "residue", deleted: true})
+			}
+			env := newWBTestEnv(t, metas, map[string]string{
+				"dir/active": jsonl, "dir/residue": tc.content,
+			})
+			c := NewWorkBuddyCollector(env.cfg())
+			result, err := c.Collect(context.Background(), CollectRequest{ScanExistingJSONL: true}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError {
+				if result.PartialErr == nil || !strings.Contains(result.PartialErr.Error(), WorkBuddyMetadataErrPrefix) {
+					t.Fatalf("应报告元数据暂缓，实际为 %v", result.PartialErr)
+				}
+			} else if result.PartialErr != nil {
+				t.Fatalf("已删除的空文件应跳过，实际为 %v", result.PartialErr)
+			} else {
+				// 已删除的空文件走「不写跳过门」分支（下一轮仍按源库当时的会话
+				// 状态判断）：residue 对应 <projects_dir>/dir/residue.jsonl，不得
+				// 写入 FileStatuses；有效会话 active 的成功文件状态应恰好一条。
+				if len(result.FileStatuses) != 1 ||
+					result.FileStatuses[0].Path != filepath.Join(env.projectsDir, "dir", "active.jsonl") {
+					t.Fatalf("已删除的空文件不得写入 FileStatuses（只应有 active 状态），实际为 %+v", result.FileStatuses)
+				}
+			}
+			if len(result.Messages) != 1 || result.Messages[0].SessionID != "active" ||
+				len(result.Sessions) != 1 || result.Sessions[0].ID != "active" ||
+				len(result.WorkBuddyPlans) != 1 || result.WorkBuddyPlans[0].SessionID != "active" ||
+				len(result.WorkBuddyExcluded) != 0 {
+				t.Fatalf("只能产出有效会话，实际为 %+v", result)
+			}
+		})
 	}
 }
 
