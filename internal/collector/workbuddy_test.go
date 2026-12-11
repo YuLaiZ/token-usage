@@ -541,6 +541,48 @@ func TestWorkBuddyCollector_Collect_BasicFlow(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyCollector_Collect_ModelsFileFormats(t *testing.T) {
+	const mapped = `{"models":[{"id":"DeepSeek-V4-Pro","vendor":"DeepSeek"}],"availableModels":["DeepSeek-V4-Pro"]}`
+	for _, tc := range []struct {
+		name     string
+		content  string
+		provider string
+	}{
+		{name: "object", content: mapped, provider: "DeepSeek"},
+		{name: "ignore differently cased field before models", content: `{"Models":42,"models":[{"id":"DeepSeek-V4-Pro","vendor":"DeepSeek"}]}`, provider: "DeepSeek"},
+		{name: "ignore differently cased field after models", content: `{"models":[{"id":"DeepSeek-V4-Pro","vendor":"DeepSeek"}],"modelS":[{"id":"DeepSeek-V4-Pro","vendor":"Other"}]}`, provider: "DeepSeek"},
+		{name: "differently cased field without models", content: `{"Models":[{"id":"DeepSeek-V4-Pro","vendor":"Other"}]}`, provider: model.ClientWorkBuddy},
+		{name: "empty file", provider: model.ClientWorkBuddy},
+		{name: "whitespace only", content: " \t\r\n", provider: model.ClientWorkBuddy},
+		{name: "object without models", content: `{"availableModels":["DeepSeek-V4-Pro"]}`, provider: model.ClientWorkBuddy},
+		{name: "null models", content: `{"models":null}`, provider: model.ClientWorkBuddy},
+		{name: "invalid models type", content: `{"models":{}}`},
+		{name: "truncated object", content: `{"models":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWBTestEnv(t, defaultWBMetas("sess-001"), map[string]string{
+				"app/sess-001": usageLine(wbTS(2025, 6, 8), "deepseek-v4-pro", 100, 20, 30) + "\n",
+			})
+			if err := os.WriteFile(filepath.Join(env.root, "models.json"), []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			result, err := NewWorkBuddyCollector(env.cfg()).Collect(context.Background(), CollectRequest{}, slog.Default())
+			if tc.provider == "" {
+				if err == nil || !strings.Contains(err.Error(), "解析 models.json 失败") || len(result.Messages) != 0 {
+					t.Fatalf("expected models.json error and no messages, got %v, %d messages", err, len(result.Messages))
+				}
+				return
+			}
+			if err != nil || result.PartialErr != nil || len(result.Messages) != 1 {
+				t.Fatalf("expected one message, got %d, error %v, partial error %v", len(result.Messages), err, result.PartialErr)
+			}
+			if msg := result.Messages[0]; msg.Provider != tc.provider || msg.TotalTokens != 120 {
+				t.Fatalf("provider and tokens = %q, %d; want %q, 120", msg.Provider, msg.TotalTokens, tc.provider)
+			}
+		})
+	}
+}
+
 func TestWorkBuddyCollector_Collect_ThreeLevelPath(t *testing.T) {
 	jsonl := usageLine(wbTS(2025, 6, 8), "m", 10, 5, 0) + "\n"
 	env := newWBTestEnv(t, defaultWBMetas("uuid-001"),

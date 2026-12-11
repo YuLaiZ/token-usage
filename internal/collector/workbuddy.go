@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -784,7 +785,7 @@ func workbuddyInferProject(directory string) string {
 // loadWorkBuddyModelsMapping 加载 ~/.workbuddy/models.json
 // 返回 model短id -> vendor 映射（vendor 作为 provider）；
 // 混合大小写条目额外补一条小写兜底键，应对会话日志中模型 id 被客户端小写化
-// 文件不存在视为空映射（用户未配置自定义模型）
+// 支持顶层模型数组和带 models 字段的对象。文件不存在或为空时使用空映射。
 func loadWorkBuddyModelsMapping(workbuddyDir string) (map[string]string, error) {
 	data, err := os.ReadFile(filepath.Join(workbuddyDir, "models.json"))
 	if err != nil {
@@ -792,6 +793,23 @@ func loadWorkBuddyModelsMapping(workbuddyDir string) (map[string]string, error) 
 			return map[string]string{}, nil
 		}
 		return nil, fmt.Errorf("读取 models.json 失败: %w", err)
+	}
+
+	data = bytes.Trim(data, " \t\r\n")
+	if len(data) == 0 {
+		return map[string]string{}, nil
+	}
+
+	if data[0] == '{' {
+		// 与 WorkBuddy 配置的精确键一致，忽略 Models 等其他字段。
+		var document map[string]json.RawMessage
+		if err := json.Unmarshal(data, &document); err != nil {
+			return nil, fmt.Errorf("解析 models.json 失败: %w", err)
+		}
+		data = document["models"]
+		if len(data) == 0 {
+			return map[string]string{}, nil
+		}
 	}
 
 	var models []struct {
