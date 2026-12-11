@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -141,6 +142,10 @@ func TestAntigravityDaemonEndToEnd(t *testing.T) {
 		agyDEUserLine(t, 0, ts1, "守护进程场景首问"),
 		agyDEPlanLine(t, 1, ts1, "gemini-3-pro", 1000, 100),
 	})
+	const oldSession = "00000000-0000-4000-8000-000000000001"
+	agyDEWriteTranscript(t, appRoot, oldSession, []string{
+		agyDEPlanLine(t, 1, ts1, "gemini-3-pro", 0, 0),
+	})
 
 	cfg := &config.Config{
 		DataDir: filepath.Join(home, "data"),
@@ -189,21 +194,57 @@ func TestAntigravityDaemonEndToEnd(t *testing.T) {
 		t.Fatalf("first run: %v", err)
 	}
 
-	// 重启：文件不变时不得重复写。
+	// The historical transcript is unchanged. Only the companion has arrived.
+	agyDEWriteNativeUsage(t, appRoot, oldSession, 1795824000)
+	// 重启：旧轨迹应补采，而且已采请求不能重复写。
 	cancel2, done2, ready2 := runOnce("agy-e2e-2")
 	<-ready2
+	agyDEWaitMessages(t, cfg.DataDir, 3)
 	time.Sleep(1500 * time.Millisecond)
-	if got := agyDECountMessages(t, cfg.DataDir); got != 2 {
+	if got := agyDECountMessages(t, cfg.DataDir); got != 3 {
 		t.Fatalf("restart duplicated rows: %d", got)
 	}
 
 	// 追加第三条 PR（ts3 保持时刻递增形态），验证重启后的实例继续采集。
 	agyDEAppendTranscriptLine(t, appRoot, "sess-daemon",
 		agyDEPlanLine(t, 3, ts3, "gemini-3-pro", 3000, 300))
-	agyDEWaitMessages(t, cfg.DataDir, 3)
+	agyDEWaitMessages(t, cfg.DataDir, 4)
 
 	cancel2()
 	if err := <-done2; err != nil && err != context.Canceled {
 		t.Fatalf("second run: %v", err)
+	}
+}
+
+func agyDEWriteNativeUsage(t *testing.T, root, id string, unixSeconds uint64) {
+	t.Helper()
+	dir := filepath.Join(root, "conversations")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := sql.Open("sqlite", filepath.Join(dir, id+".db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Exec("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INTEGER);" +
+		"CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);" +
+		"CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);" +
+		"CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec("INSERT INTO trajectory_meta VALUES (?, ?, 4)", "1"+id[1:], id); err != nil {
+		t.Fatal(err)
+	}
+	nested := func(dst []byte, field uint64, body []byte) []byte {
+		dst = binary.AppendUvarint(dst, field<<3|2)
+		dst = binary.AppendUvarint(dst, uint64(len(body)))
+		return append(dst, body...)
+	}
+	meta := nested(nil, 1, binary.AppendUvarint([]byte{8}, unixSeconds))
+	meta = nested(meta, 9, []byte{16, 60, 24, 7, 32, 8, 40, 20, 72, 2, 80, 5})
+	meta = nested(meta, 20, nested(nil, 4, []byte(id)))
+	if _, err := conn.Exec("INSERT INTO steps VALUES (1, 15, 3, ?)", meta); err != nil {
+		t.Fatal(err)
 	}
 }

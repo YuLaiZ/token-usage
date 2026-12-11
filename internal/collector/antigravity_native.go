@@ -114,9 +114,10 @@ func agyResolveModel(candidate, nativeModel string) string {
 
 // agyNativeInfo 一个模型请求步在伴生库中的原生信息。
 type agyNativeInfo struct {
-	Model     string // agyNativeModel 定稿结果，可能为 ""
-	LatencyMS int64  // first_token + streaming 毫秒和；无法得出则 0
-	CreatedAt time.Time
+	Model       string // agyNativeModel 定稿结果，可能为 ""
+	LatencyMS   int64  // first_token + streaming 毫秒和；无法得出则 0
+	CreatedAt   time.Time
+	UsageSource string
 }
 
 // agyPBField 是 protobuf 二进制编码中单个字段的解析结果。
@@ -322,8 +323,9 @@ func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int, needMode
 			return nil, err
 		}
 		createdAt := agyNativeStepCreatedAt(stepMetadata)
+		usageSource := agyStepUsageSource(stepMetadata)
 		if !createdAt.IsZero() {
-			info[stepIdx] = agyNativeInfo{CreatedAt: createdAt}
+			info[stepIdx] = agyNativeInfo{CreatedAt: createdAt, UsageSource: usageSource}
 		}
 		if !needModelOrLatency {
 			continue
@@ -343,9 +345,10 @@ func loadAgyNativeInfo(ctx context.Context, db *sql.DB, stepIdxs []int, needMode
 		}
 		tier, base, latencyMS := agyDecodeGenMetadata(genData)
 		info[stepIdx] = agyNativeInfo{
-			Model:     agyNativeModel(tier, base),
-			LatencyMS: latencyMS,
-			CreatedAt: createdAt,
+			Model:       agyNativeModel(tier, base),
+			LatencyMS:   latencyMS,
+			CreatedAt:   createdAt,
+			UsageSource: usageSource,
 		}
 	}
 	return info, nil

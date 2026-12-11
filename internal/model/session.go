@@ -1,7 +1,10 @@
 // internal/model/session.go
 package model
 
-import "regexp"
+import (
+	"regexp"
+	"time"
+)
 
 const (
 	ClientClaudeCode    = "Claude Code"
@@ -221,4 +224,36 @@ type AntigravityForkCopy struct {
 	SourceSession string
 	SourceMessage string
 	Promoted      bool
+}
+
+const (
+	AntigravityNativeUsageMarker     = ":native-usage:v1:"
+	AntigravityNativeUsageTimeLayout = "20060102T150405.000000000Z"
+)
+
+// AntigravityUsageEvidence describes one candidate or metered request in the
+// current transcript. Only native-derived IDs are eligible for replacement.
+type AntigravityUsageEvidence struct {
+	FirstLine       int
+	StepIndex       int
+	Epoch           int
+	NativeID        string
+	PromotedSource  string
+	InheritedSource string
+	Stable          bool
+	AnchorEpoch     int
+	AnchorFirst     time.Time
+	AnchorBefore    time.Time
+	InputDigest     string
+	OutsideDate     bool
+}
+
+// AntigravityUsageAnchor identifies an empty response still present in the transcript.
+type AntigravityUsageAnchor struct {
+	CoveredAtLine int
+	StepIndex     int
+	Epoch         int
+	First         time.Time
+	Before        time.Time
+	InputDigest   string
 }

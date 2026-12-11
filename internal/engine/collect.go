@@ -385,6 +385,35 @@ func persistClientBatch(
 			}
 		}
 	}
+	var nativeUsageRemovals []db.AntigravityUsageRemoval
+	if client == "antigravity" && len(collected.AntigravityUsage) > 0 {
+		fullScan := len(req.Dates) == 0 && req.ChangedFile == ""
+		proposed := len(messages)
+		messages, nativeUsageRemovals, err = db.PlanAntigravityUsage(ctx, tx, messages,
+			collected.AntigravityUsage, collected.AntigravityUsageAnchors, req.Dates, fullScan)
+		if err != nil {
+			return fmt.Errorf("%s: %w", ui.Bi("plan antigravity usage", "规划 Antigravity 缺数账目收敛"), err)
+		}
+		if len(messages) != proposed || len(nativeUsageRemovals) > 0 {
+			log.Debug("antigravity 缺数账目核对", "filtered", proposed-len(messages), "removed", len(nativeUsageRemovals))
+		}
+		collected.Messages = messages
+		active := make(map[string]bool, len(collected.Sessions))
+		for _, m := range messages {
+			active[m.SessionID] = true
+		}
+		kept := collected.Sessions[:0]
+		for _, session := range collected.Sessions {
+			if active[session.ID] {
+				kept = append(kept, session)
+			} else if session.AgentParentID != "" {
+				collected.SessionRelations = append(collected.SessionRelations, model.Session{
+					ID: session.ID, Client: session.Client, AgentParentID: session.AgentParentID,
+				})
+			}
+		}
+		collected.Sessions = kept
+	}
 	if len(messages) > 0 {
 		if _, err := db.UpsertMessages(ctx, tx, messages); err != nil {
 			return fmt.Errorf("%s: %w", ui.Bi("save messages", "保存 messages"), err)
@@ -462,6 +491,11 @@ func persistClientBatch(
 				}
 				messages = kept
 			}
+		}
+	}
+	if len(nativeUsageRemovals) > 0 {
+		if err := db.RemoveAntigravityUsageRows(ctx, tx, nativeUsageRemovals); err != nil {
+			return fmt.Errorf("%s: %w", ui.Bi("replace antigravity usage", "替换 Antigravity 原生补采行"), err)
 		}
 	}
 	if err := mimoRekey.finish(ctx, tx); err != nil {

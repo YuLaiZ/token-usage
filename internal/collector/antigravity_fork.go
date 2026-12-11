@@ -23,11 +23,12 @@ type agyForkSource struct {
 }
 
 type agyForkMetadata struct {
-	trajectoryID string
-	kind         int
-	source       agyForkSource
-	lowerCut     int
-	boundary     time.Time
+	trajectoryID     string
+	kind             int
+	source           agyForkSource
+	lowerCut         int
+	boundary         time.Time
+	usageOriginKnown bool
 }
 
 func decodeAgyForkSource(data []byte) (agyForkSource, bool) {
@@ -70,6 +71,7 @@ func loadAgyForkMetadata(ctx context.Context, db *sql.DB, id string) (agyForkMet
 		return agyForkMetadata{}, nil
 	}
 	if meta.kind != 4 {
+		meta.usageOriginKnown = meta.kind == 22
 		return meta, nil
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT idx, data FROM parent_references ORDER BY idx DESC LIMIT 3")
@@ -97,6 +99,10 @@ func loadAgyForkMetadata(ctx context.Context, db *sql.DB, id string) (agyForkMet
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return meta, err
+	}
+	if len(sources) == 0 {
+		meta.usageOriginKnown = true
+		return meta, nil
 	}
 	if previousIdx != 0 {
 		return meta, nil
@@ -129,6 +135,7 @@ func loadAgyForkMetadata(ctx context.Context, db *sql.DB, id string) (agyForkMet
 		return meta, nil
 	}
 	meta.source = direct
+	meta.usageOriginKnown = true
 	meta.boundary = boundary
 	return meta, nil
 }

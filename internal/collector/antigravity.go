@@ -393,6 +393,9 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 	finalized := make(map[string][]agyEnhancedStep, len(winnerOrder))
 	spans := make(map[string][2]int64, len(winnerOrder))
 	forks := make(map[string]agyForkMetadata)
+	stableTranscripts := make(map[string]bool)
+	result.AntigravityUsage = make(map[string]model.AntigravityUsageEvidence)
+	result.AntigravityUsageAnchors = make(map[string][]model.AntigravityUsageAnchor)
 	for _, id := range winnerOrder {
 		if frozen[id] {
 			continue
@@ -402,9 +405,12 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 			// 缓存命中副本已是定稿结果，直接进入产出。
 			finalized[id] = cp.entry.steps
 			spans[id] = [2]int64{cp.entry.firstTS, cp.entry.lastTS}
-			if cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath) &&
-				cp.nativeSig == agyNativeDBSignature(cp.convDB) {
-				forks[id] = cp.entry.fork
+			stableTranscripts[id] = cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath)
+			if stableTranscripts[id] {
+				result.AntigravityUsageAnchors[id] = cp.entry.usageAnchors
+				if cp.nativeSig == agyNativeDBSignature(cp.convDB) {
+					forks[id] = cp.entry.fork
+				}
 			}
 			continue
 		}
@@ -421,13 +427,20 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 			(cp.before == cp.after &&
 				cp.status.Err == nil && cp.status.BadLines == 0 && cp.status.OversizedLines == 0 &&
 				cp.status.TrailingNewline && !cp.parsed.HasRunning)
-		if transcriptClean && !nativeReadFailed && cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath) &&
-			cp.nativeSig == agyNativeDBSignature(cp.convDB) {
+		stableTranscripts[id] = transcriptClean && cp.before == fsident.SnapshotOfFile(cp.file.TranscriptPath)
+		var usageAnchors []model.AntigravityUsageAnchor
+		if stableTranscripts[id] {
+			usageAnchors = agyUsageAnchors(cp.parsed)
+			result.AntigravityUsageAnchors[id] = usageAnchors
+		}
+		if stableTranscripts[id] && !nativeReadFailed && cp.nativeSig == agyNativeDBSignature(cp.convDB) {
 			forks[id] = fork
 			c.cache.put(cp.file.TranscriptPath, agyCacheEntry{
 				transcriptSnap: cp.before,
 				nativeSig:      cp.nativeSig,
 				fork:           fork,
+				meteredSteps:   len(cp.parsed.Steps),
+				usageAnchors:   usageAnchors,
 				steps:          steps,
 				firstTS:        cp.parsed.FirstTS,
 				lastTS:         cp.parsed.LastTS,
@@ -443,9 +456,32 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 		allowed[d] = struct{}{}
 	}
 	validSet := make(map[string]bool)
+	promotions := make(map[string]bool)
+	fullUsageScan := len(req.Dates) == 0 && req.ChangedFile == ""
 	for _, id := range winnerOrder {
-		if !frozen[id] && len(finalized[id]) > 0 {
+		if frozen[id] || len(finalized[id]) == 0 {
+			continue
+		}
+		cp := winners[id]
+		fork, stable := forks[id]
+		source := fork.source
+		if source.kind == 22 {
+			_, present := winners[source.sessionID]
+			promotions[id] = !present && !forkDiscoveryIncomplete && !isFrozen(source.sessionID, false) &&
+				agyForkSourceAbsent(states, source.sessionID)
+		}
+		if agyCollectStepCount(cp) > 0 {
 			validSet[id] = true
+			continue
+		}
+		if fullUsageScan && stable && cp.nativeSig.Exists {
+			for _, step := range finalized[id] {
+				if _, admitted := agyUsageEvidence(id, step, fork, promotions[id], source.sessionID != "",
+					stableTranscripts[id], true); admitted {
+					validSet[id] = true
+					break
+				}
+			}
 		}
 	}
 	ancestors := make(map[string]bool)
@@ -470,7 +506,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 		cp := winners[id]
 		parent := parentOf(id)
 		steps := finalized[id]
-		if len(steps) == 0 {
+		if !validSet[id] {
 			// 被有消息子孙引用的中间层空壳子代理：仅补父链关系。
 			if ancestors[id] && parent != "" {
 				result.SessionRelations = append(result.SessionRelations, model.Session{
@@ -502,7 +538,8 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 		}
 		title := agyMetaResolveTitle(summary, sub, parent != "", annotationTitle, firstPrompt)
 
-		fork := forks[id]
+		nativeFork, nativeStable := forks[id]
+		fork := nativeFork
 		var origin agyForkOrigin
 		if source := fork.source; source.sessionID != "" {
 			if sourceWinner, ok := winners[source.sessionID]; ok {
@@ -523,8 +560,9 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 				} else {
 					fork = agyForkMetadata{}
 				}
-			} else if !forkDiscoveryIncomplete && !isFrozen(source.sessionID, false) && agyForkSourceAbsent(states, source.sessionID) {
-				origin.promoted = source.kind == 22
+			} else if promotions[id] ||
+				(source.kind == 4 && !forkDiscoveryIncomplete && !isFrozen(source.sessionID, false) && agyForkSourceAbsent(states, source.sessionID)) {
+				origin.promoted = promotions[id]
 			} else {
 				fork = agyForkMetadata{}
 			}
@@ -532,9 +570,23 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 
 		var hit []model.Message
 		for _, step := range steps {
+			proof, admitted := agyUsageEvidence(id, step, nativeFork, origin.promoted, fork.source.sessionID != "", stableTranscripts[id], nativeStable && cp.nativeSig.Exists)
+			if !admitted {
+				logger.Debug("antigravity 缺数响应来源未确认", "session", id, "step", step.StepIndex)
+				continue
+			}
+			if step.IsNativeUsage && !fullUsageScan {
+				continue
+			}
 			date := agyTsMsToDate(step.TS)
 			if _, ok := allowed[date]; len(allowed) != 0 && !ok {
-				continue
+				if step.EmptyResponse == nil {
+					continue
+				}
+				if _, ok := allowed[agyTsMsToDate(step.EmptyResponse.TS)]; !ok {
+					continue
+				}
+				proof.OutsideDate = true
 			}
 			msg := model.Message{
 				ID:                step.MessageID,
@@ -557,6 +609,10 @@ func (c *AntigravityCollector) Collect(ctx context.Context, req CollectRequest, 
 				Project:           project,
 			}
 			hit = append(hit, msg)
+			result.AntigravityUsage[msg.ID] = proof
+			if step.IsNativeUsage {
+				continue
+			}
 			if copy, ok := fork.copyForStep(step, msg.Client, id, origin); ok {
 				result.AntigravityForkCopies = append(result.AntigravityForkCopies, copy)
 			}
@@ -658,7 +714,7 @@ func agyShouldFallbackHomeConfig(root agyRoot, home string) bool {
 // agyCollectStepCount 报告副本的有效步数（裁决排序第一序）。
 func agyCollectStepCount(cp agyCollectCopy) int {
 	if cp.entry != nil {
-		return len(cp.entry.steps)
+		return cp.entry.meteredSteps
 	}
 	if cp.parsed != nil {
 		return len(cp.parsed.Steps)
@@ -712,7 +768,12 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 	nativeReadFailed := false
 	forkReadFailed := false
 	var fork agyForkMetadata
-	if len(parsed.Steps) > 0 {
+	var usageSteps []agyEnhancedStep
+	for _, candidate := range parsed.MissingUsage {
+		aliveMsgID[candidate.StepIndex] = candidate.MessageID
+		needModelOrLatency = true
+	}
+	if len(parsed.Steps) > 0 || len(parsed.MissingUsage) > 0 {
 		if _, err := os.Stat(cp.convDB); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				// 无头运行或全新会话没有伴生库：正常态，不算故障。
@@ -743,6 +804,9 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 			loaded, lerr := loadAgyNativeInfo(ctx, db, idxs, needModelOrLatency)
 			var forkErr error
 			fork, forkErr = loadAgyForkMetadata(ctx, db, cp.file.ID)
+			if lerr == nil && forkErr == nil && fork.usageOriginKnown {
+				usageSteps, lerr = loadAgyMissingUsage(ctx, db, cp.file.ID, parsed.MissingUsage, loaded)
+			}
 			_ = db.Close()
 			if forkErr != nil {
 				forkReadFailed = true
@@ -758,7 +822,7 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 					if info.Model == "" && info.LatencyMS <= 0 {
 						continue
 					}
-					if mid, ok := aliveMsgID[idx]; ok {
+					if mid := aliveMsgID[idx]; mid != "" {
 						c.cache.memoPut(cp.file.TranscriptPath, mid,
 							agyNativeMemo{model: info.Model, latencyMS: info.LatencyMS})
 					}
@@ -776,6 +840,7 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 		} else {
 			info := infos[step.StepIndex]
 			es.NativeCreatedAt = info.CreatedAt
+			es.NativeUsageSource = info.UsageSource
 			if nativeReadFailed {
 				if memo, ok := c.cache.memoGet(cp.file.TranscriptPath, step.MessageID); ok {
 					info = agyNativeInfo{Model: memo.model, LatencyMS: memo.latencyMS}
@@ -788,5 +853,5 @@ func (c *AntigravityCollector) agyEnhanceSteps(ctx context.Context, cp *agyColle
 		}
 		steps = append(steps, es)
 	}
-	return steps, fork, nativeReadFailed || forkReadFailed
+	return append(steps, usageSteps...), fork, nativeReadFailed || forkReadFailed
 }

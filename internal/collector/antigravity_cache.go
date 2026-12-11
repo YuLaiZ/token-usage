@@ -20,9 +20,11 @@ type agyNativeMemo struct {
 // 最终落库的模型 ID 与估算时长。
 type agyEnhancedStep struct {
 	agyStep
-	Model           string
-	DurationMS      int64
-	NativeCreatedAt time.Time
+	Model             string
+	DurationMS        int64
+	NativeCreatedAt   time.Time
+	NativeUsageSource string
+	IsNativeUsage     bool
 }
 
 // agyCacheEntry 一份轨迹文件的完整定稿结果，按「轨迹文件快照 + 伴生库指纹」
@@ -32,6 +34,8 @@ type agyCacheEntry struct {
 	nativeSig      agyNativeDBSig     // 读前读后一致的伴生库指纹
 	fork           agyForkMetadata
 	steps          []agyEnhancedStep // 已定稿的全部步
+	meteredSteps   int
+	usageAnchors   []model.AntigravityUsageAnchor
 	firstTS        int64
 	lastTS         int64
 	firstPrompt    string

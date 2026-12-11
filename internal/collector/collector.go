@@ -112,7 +112,9 @@ type CollectResult struct {
 	Messages []model.Message
 	Sessions []model.Session
 	// AntigravityForkCopies are verified source candidates reconciled in the write transaction.
-	AntigravityForkCopies []model.AntigravityForkCopy
+	AntigravityForkCopies   []model.AntigravityForkCopy
+	AntigravityUsage        map[string]model.AntigravityUsageEvidence
+	AntigravityUsageAnchors map[string][]model.AntigravityUsageAnchor
 	// hasUsage 报告该文件完整解析后是否存在带非零 token 的 assistant 消息，
 	// 与按日期过滤无关。仅 collector 内部用于同一会话多副本的元数据来源裁决：
 	// 日期采集不能因为过滤后的消息为空而改选其他副本。

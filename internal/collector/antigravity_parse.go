@@ -52,6 +52,10 @@ type agyStep struct {
 	FirstCreatedAt     time.Time
 	FirstCreatedBefore time.Time
 	FirstLineDigest    [sha256.Size]byte
+	FirstLine          int
+	CoveredAtLine      int
+	InputDigest        [sha256.Size]byte
+	EmptyResponse      *agyStep
 	// LineModel 行内 model 原文（可能为空）。
 	LineModel string
 	// InheritedModel 前序 Model Selection 设置解析出的模型原文（同纪元内
@@ -69,7 +73,9 @@ type agyStep struct {
 type agyParsedTranscript struct {
 	// Steps 按 Epoch 升序、再 StepIndex 升序的全部已定稿步（含被剪枝的
 	// 旧分支步）。
-	Steps []agyStep
+	Steps        []agyStep
+	MissingUsage []agyStep
+	CoveredUsage []agyStep
 	// FirstTS/LastTS 文件内最早/最晚事件的 Unix 毫秒（历史克隆步单独记极值，
 	// 全文件只有克隆步时用其兜底）。
 	FirstTS int64
@@ -236,6 +242,7 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 	settingsHistory := map[int]string{}
 	// branchResponses 当前纪元暂存的已定稿步；撤回或文件结束时升序封存。
 	branchResponses := map[int]agyStep{}
+	missingUsage := map[int]agyStep{}
 	var committedSteps []agyStep
 	runningSteps := map[int]struct{}{}
 	hasUnindexedRunning := false
@@ -324,6 +331,15 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 				return
 			}
 			inputHash = sha256.Sum256([]byte(text))
+			for idx := range missingUsage {
+				if idx >= rewindIdx {
+					if anchor := missingUsage[idx]; !anchor.FirstCreatedAt.IsZero() {
+						anchor.CoveredAtLine = lineNo
+						out.CoveredUsage = append(out.CoveredUsage, anchor)
+					}
+					delete(missingUsage, idx)
+				}
+			}
 			rewound := seenUserStep[rewindIdx]
 			if !rewound {
 				// /fork 分叉后先发真实输入、再撤回到更早的历史步时，历史步只记在
@@ -401,6 +417,27 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 		}
 		if ln.InputTokens == 0 && ln.OutputTokens == 0 && ln.CacheReadTokens == 0 &&
 			ln.CacheWriteTokens == 0 && (ln.TotalTokens == nil || *ln.TotalTokens == 0) {
+			if ln.Status == "DONE" && ln.StepIndex != nil && *ln.StepIndex >= 0 && tsOK {
+				idx := *ln.StepIndex
+				if _, metered := branchResponses[idx]; !metered {
+					anchor := agyStep{
+						Epoch: epoch, StepIndex: idx, Status: ln.Status, TS: tsMs,
+						FirstCreatedAt: createdAt, FirstCreatedBefore: agyCreatedBefore(ln.CreatedAt, createdAt),
+						FirstLineDigest: sha256.Sum256(line), InputDigest: inputHash, LineModel: ln.Model,
+						FirstLine: lineNo,
+					}
+					best := -1
+					for k, name := range settingsHistory {
+						if k <= idx && k > best {
+							best, anchor.InheritedModel = k, name
+						}
+					}
+					if old, exists := missingUsage[idx]; exists && old.FirstLineDigest != anchor.FirstLineDigest {
+						anchor = agyStep{} // conflicting empty terminal rows
+					}
+					missingUsage[idx] = anchor
+				}
+			}
 			return
 		}
 		if ln.StepIndex == nil || *ln.StepIndex < 0 || !tsOK {
@@ -431,9 +468,17 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 		prior := branchResponses[idx]
 		id := prior.MessageID
 		if id == "" {
+			prior.InputDigest = inputHash
+			// An intervening higher step can start another request without
+			// covering this response. The original anchor keeps its own input.
+			if anchor, ok := missingUsage[idx]; ok && !anchor.FirstCreatedAt.IsZero() {
+				prior.EmptyResponse = &anchor
+			}
+			delete(missingUsage, idx)
 			prior.FirstCreatedAt = createdAt
 			prior.FirstCreatedBefore = agyCreatedBefore(ln.CreatedAt, createdAt)
 			prior.FirstLineDigest = sha256.Sum256(line)
+			prior.FirstLine = lineNo
 			slot := fmt.Sprintf("%s:step:%d", conversationID, idx)
 			if epoch >= 1 {
 				slot = fmt.Sprintf("%s:rewind:%d:step:%d", conversationID, epoch, idx)
@@ -453,6 +498,9 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 			FirstCreatedAt:     prior.FirstCreatedAt,
 			FirstCreatedBefore: prior.FirstCreatedBefore,
 			FirstLineDigest:    prior.FirstLineDigest,
+			FirstLine:          prior.FirstLine,
+			InputDigest:        prior.InputDigest,
+			EmptyResponse:      prior.EmptyResponse,
 			Epoch:              epoch,
 			StepIndex:          idx,
 			Status:             ln.Status,
@@ -507,6 +555,14 @@ func parseAgyTranscriptStream(ctx context.Context, conversationID string, r io.R
 
 	commitBranch()
 	out.Steps = committedSteps
+	for _, candidate := range missingUsage {
+		if !candidate.FirstCreatedAt.IsZero() {
+			out.MissingUsage = append(out.MissingUsage, candidate)
+		}
+	}
+	sort.Slice(out.MissingUsage, func(i, j int) bool {
+		return out.MissingUsage[i].StepIndex < out.MissingUsage[j].StepIndex
+	})
 	out.HasRunning = len(runningSteps) > 0 || hasUnindexedRunning
 	out.FirstPrompt = firstPrompt
 	if out.FirstPrompt == "" {
