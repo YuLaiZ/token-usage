@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -116,7 +117,9 @@ type parsedResult struct {
 // 规则：
 //   - 切点前的 message/attempt/retry/title 不参与；request/context 保留最后一个作为初始路由；
 //   - attempt 用 retry-started 分段，段内替换、跨段累加；
-//   - 每个槽只产一行；最终非零产 Message，最终 0 且曾非零产 Obsolete，其余不产。
+//   - 每个槽只产一行；最终非零产 Message，最终 0 且曾非零产 Obsolete，其余不产；
+//   - 切点后没有 session/title 的子会话（带 parentSession）依次用描述标签、
+//     首条委派任务回退标题；主会话不做回退。
 func buildDSHResult(decoded *dshDecoded) parsedResult {
 	var result parsedResult
 	if decoded == nil || !decoded.HasUsageEvents {
@@ -141,6 +144,9 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 	ownUsage := false
 	// pluginPending 暂存插件记录的判定结果;产行、全 0 过滤、副本判定与告警在后续阶段接管。
 	var pluginPending []dshPluginPending
+	// 子会话的回退标题来源，取最后一条有效描述标签与首条委派任务。
+	var descriptorLabel, taskText string
+	fallbackTitle := decoded.Header.ParentSession != ""
 
 	for _, event := range decoded.Events {
 		if event.Type == "compaction/summary" {
@@ -181,6 +187,18 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 			if json.Unmarshal(event.Data, &data) == nil && data.Title != "" {
 				session.Title = data.Title
 			}
+		case "subagent/descriptor":
+			if !fallbackTitle {
+				continue
+			}
+			if label := parseDSHDescriptorLabel(event.Data); label != "" {
+				descriptorLabel = label
+			}
+		case "user/message":
+			if !fallbackTitle || taskText != "" {
+				continue
+			}
+			taskText = dshDelegatedTaskText(event, decoded.Header.ParentSession)
 		case "llm/retry-started":
 			var data struct {
 				Turn int `json:"turn"`
@@ -300,6 +318,10 @@ func buildDSHResult(decoded *dshDecoded) parsedResult {
 		dshPluginAggregatedNotes(incompleteCounts, dshPluginNoteIncomplete)...)
 	result.PluginNotes = append(result.PluginNotes,
 		dshPluginAggregatedNotes(routeMissingCounts, dshPluginNoteRouteMissing)...)
+
+	if session.Title == "" {
+		session.Title = cmp.Or(descriptorLabel, taskText)
+	}
 
 	result.CompactionSession = session
 	if !ownUsage && pluginRows == 0 {
@@ -593,6 +615,67 @@ func dshPluginAggregatedNotes(counts map[string]int, reason dshPluginNoteReason)
 		notes = append(notes, dshPluginNote{Type: typ, Reason: reason, Count: counts[typ]})
 	}
 	return notes
+}
+
+// dshTitleMaxWidth 是子会话回退标题的显示宽度上限（runewidth.StringWidth 口径，
+// CJK 单字 2 列），与 AutoClaw 派生标题同口径。
+const dshTitleMaxWidth = 100
+
+// parseDSHDescriptorLabel 读取 subagent/descriptor 的 label：首次委派时父代理给出的
+// 简短说明，dsh 用它在不回放父会话工具结果的前提下标识子会话。
+// 缺失、类型不符或仅空白时返回空串。
+func parseDSHDescriptorLabel(data json.RawMessage) string {
+	var parsed struct {
+		Label string `json:"label"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return ""
+	}
+	return dshSingleLineTitle(parsed.Label)
+}
+
+// dshDelegatedTaskText 识别一条委派任务消息并取出任务正文，返回空串表示不是委派任务。
+// 只对带 parentSession 的会话调用。可接受的来源有两种：升级后的 agent-message（发送方
+// 必须是本会话的父会话，正文前多一个 "Agent <name> sent a message: " 前缀块，按 dsh
+// 迁移指引去掉第一个内容块），以及升级前的 user。任务正文只认紧随其后的第一个内容块
+// 且必须是文本块：dsh 会在委派任务末尾追加结果投递引导文本块，越过非文本块去找文本
+// 会在纯图片等任务上把引导文字当成标题。
+func dshDelegatedTaskText(event dshEvent, parentSession string) string {
+	var data struct {
+		Source struct {
+			Kind            string `json:"kind"`
+			SenderSessionID string `json:"senderSessionId"`
+		} `json:"source"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(event.Data, &data) != nil {
+		return ""
+	}
+	start := 0
+	switch {
+	case data.Source.Kind == "agent-message" && parentSession != "" && data.Source.SenderSessionID == parentSession:
+		start = 1
+	case data.Source.Kind == "user":
+	default:
+		return ""
+	}
+	if start < len(data.Content) && data.Content[start].Type == "text" {
+		return dshSingleLineTitle(data.Content[start].Text)
+	}
+	return ""
+}
+
+// dshSingleLineTitle 把标题文本折叠为单行并按显示宽度截断，不追加省略号；
+// 空文本返回空串，由落库的空标题不覆盖语义保留库值。
+func dshSingleLineTitle(text string) string {
+	line := strings.Join(strings.Fields(text), " ")
+	if line == "" {
+		return ""
+	}
+	return truncateDisplayWidth(line, dshTitleMaxWidth)
 }
 
 func parseDSHRoute(data json.RawMessage, fallback dshSource) dshSource {
