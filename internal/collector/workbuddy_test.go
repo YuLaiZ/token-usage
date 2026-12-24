@@ -1718,3 +1718,326 @@ func TestWorkBuddy_DuplicateSessionFiles_ConflictingTargetsDefers(t *testing.T) 
 		t.Errorf("healthy 会话应正常产出: %+v", msgIDs(result.Messages))
 	}
 }
+
+// ---------- WorkBuddy 供应商按请求来源归因（providerData.requestModelId） ----------
+
+// 内置模型与用户自定义模型在会话日志 providerData.model 里可能共用同一个短 id
+// （客户端对两者统一小写化），仅凭该短 id 查 models.json 会把内置模型的用量
+// 误归到自定义条目的 vendor。requestModelId 才能区分真实请求来源：
+//   - 带 custom-local: 前缀 → 用户自定义模型，去前缀后查 models.json
+//     （先精确键，再小写兜底键）取 vendor；
+//   - 有值但不带该前缀 → 内置模型，直接归 WorkBuddy；
+//   - 缺失 / null / 空串 → 来源不可判断，保持旧行为（按 model 短 id 查）。
+// model 列在任何归因路径下都保留会话日志的原始值。
+
+// wbReqIDForm 描述会话日志 providerData.requestModelId 键的四种日志形态。
+type wbReqIDForm int
+
+const (
+	wbReqIDValue   wbReqIDForm = iota // 键存在，值为非空字符串
+	wbReqIDMissing                    // 键不存在（JSON 中不携带该键）
+	wbReqIDNull                       // 键存在，值为 JSON null
+	wbReqIDEmpty                      // 键存在，值为空串
+)
+
+// wbUsageLineWithRequestModelID 生成一条带 usage 的 assistant JSONL 行，
+// 在 usageLine 的结构上补充 providerData.requestModelId 字段；form 决定该键
+// 以「有值 / 缺失 / null / 空串」哪种形态出现，缺失即 JSON 中不带该键。
+// 消息 id 由调用方给定，保证同一会话文件内唯一。
+func wbUsageLineWithRequestModelID(ts int64, id string, form wbReqIDForm, requestModelID, model string, in, out, cache int64) string {
+	var reqIDPart string
+	switch form {
+	case wbReqIDValue:
+		reqIDPart = fmt.Sprintf(`"requestModelId":%q,`, requestModelID)
+	case wbReqIDNull:
+		reqIDPart = `"requestModelId":null,`
+	case wbReqIDEmpty:
+		reqIDPart = `"requestModelId":"",`
+	case wbReqIDMissing:
+		reqIDPart = ""
+	}
+	return fmt.Sprintf(`{"id":%q,"timestamp":%d,"role":"assistant","providerData":{%s"model":%q,"usage":{"inputTokens":%d,"outputTokens":%d,"inputTokensDetails":[{"cached_tokens":%d}],"outputTokensDetails":[{"reasoning_tokens":0}]}},"sessionId":"content-sid","cwd":"/Users/test/WorkBuddy/app"}`,
+		id, ts, reqIDPart, model, in, out, cache)
+}
+
+// providerOriginCase 是供应商归因矩阵的单个场景。
+type providerOriginCase struct {
+	name           string
+	envKey         string // 非空时多个场景共用一个采集环境（同会话文件、同 models.json）
+	msgID          string
+	reqIDForm      wbReqIDForm
+	requestModelID string // reqIDForm 为 wbReqIDValue 时写入该值
+	model          string
+	modelsJSON     string
+	wantProvider   string
+}
+
+func TestWorkBuddyCollector_ProviderByRequestOrigin(t *testing.T) {
+	// 缺失 / null / 空串三种形态无法判断来源、期望一致，共用一个采集环境；
+	// 其余场景各自独立环境，避免 models.json 条目互相干扰。
+	const sharedEnvKey = "requestModelId 缺失/null/空串形态组"
+
+	cases := []providerOriginCase{
+		{
+			// 同一短 id 同时是内置与自定义模型：带前缀的请求必须落到自定义条目的 vendor
+			name:           "自定义与内置同名，自定义",
+			msgID:          "m-wb-custom-same-name",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:deepseek-v4.1-flash",
+			model:          "deepseek-v4.1-flash",
+			modelsJSON:     `[{"id":"deepseek-v4.1-flash","vendor":"OpenCode Go"}]`,
+			wantProvider:   "OpenCode Go",
+		},
+		{
+			// 同一短 id 不带 custom-local: 前缀，是内置模型的请求，不查 models.json
+			name:           "自定义与内置同名，内置",
+			msgID:          "m-wb-builtin-same-name",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "deepseek-v4.1-flash",
+			model:          "deepseek-v4.1-flash",
+			modelsJSON:     `[{"id":"deepseek-v4.1-flash","vendor":"OpenCode Go"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// 自定义条目 id 为混合大小写，请求 id 去前缀后按精确键命中
+			name:           "自定义条目 id 混合大小写",
+			msgID:          "m-glm-mixed-entry",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:GLM-5.3-Flash",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"GLM-5.3-Flash","vendor":"GLM Coding Plan"}]`,
+			wantProvider:   "GLM Coding Plan",
+		},
+		{
+			// 自定义请求 id 整体小写：去前缀后直接命中映射构建时为混合大小写条目补的小写键
+			name:           "自定义请求 id 整体小写",
+			msgID:          "m-glm-lowercase-request",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:glm-5.3-flash",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"GLM-5.3-Flash","vendor":"GLM Coding Plan"}]`,
+			wantProvider:   "GLM Coding Plan",
+		},
+		{
+			// 去前缀后的 id 既不是条目精确键、也不是它的小写形态：精确查找落空，
+			// 必须由判定函数第二段的小写查找命中条目的兜底键，删掉该段此用例即失败
+			name:           "自定义请求 id 混合大小写，经判定函数小写查找命中",
+			msgID:          "m-glm-mixed-request",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:Glm-5.3-FLASH",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"GLM-5.3-Flash","vendor":"GLM Coding Plan"}]`,
+			wantProvider:   "GLM Coding Plan",
+		},
+		{
+			// 不带前缀的内置请求即使小写兜底键能命中自定义条目，也必须保持 WorkBuddy
+			name:           "内置与自定义仅差大小写",
+			msgID:          "m-glm-builtin-case-only",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "glm-5.3-flash",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"GLM-5.3-Flash","vendor":"GLM Coding Plan"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// 两个大小写变体各有归属：按请求 id 的精确键取混合大小写条目，
+			// 而不是按日志 model（已被小写化）命中小写条目
+			name:           "大小写变体并存",
+			msgID:          "m-glm-variant-exact",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:GLM-5.3-Flash",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"GLM-5.3-Flash","vendor":"Vendor A"},{"id":"glm-5.3-flash","vendor":"Vendor B"}]`,
+			wantProvider:   "Vendor A",
+		},
+		{
+			// 条目顺序反转后结果不变：models.json 条目顺序不得影响按精确键的命中
+			name:           "大小写变体并存（条目顺序反转）",
+			msgID:          "m-glm-variant-reversed",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:GLM-5.3-Flash",
+			model:          "glm-5.3-flash",
+			modelsJSON:     `[{"id":"glm-5.3-flash","vendor":"Vendor B"},{"id":"GLM-5.3-Flash","vendor":"Vendor A"}]`,
+			wantProvider:   "Vendor A",
+		},
+		{
+			// 自定义条目已被用户删除：查不到归属时回退客户端来源 WorkBuddy
+			name:           "自定义条目已从 models.json 删除",
+			msgID:          "m-custom-entry-deleted",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:deepseek-v4-flash",
+			model:          "deepseek-v4-flash",
+			modelsJSON:     `[{"id":"deepseek-v4.1-flash","vendor":"OpenCode Go"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// 只有 custom-local: 前缀标记自定义来源；其他前缀视为内置模型
+			name:           "其他前缀（企业网关模型）",
+			msgID:          "m-custom-other-prefix",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom:deepseek-v4.1-flash",
+			model:          "deepseek-v4.1-flash",
+			modelsJSON:     `[{"id":"deepseek-v4.1-flash","vendor":"OpenCode Go"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// 前缀后为空意味着自定义 id 无效，不能拿日志 model 顶替查询
+			name:           "前缀后为空",
+			msgID:          "m-custom-empty-suffix",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "custom-local:",
+			model:          "deepseek-v4.1-flash",
+			modelsJSON:     `[{"id":"deepseek-v4.1-flash","vendor":"OpenCode Go"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// 内置请求 id 与日志 model 不同，且两个 id 在 models.json 里各有归属不同的条目：
+			// 不带前缀即归 WorkBuddy，无论误按 requestModelId 还是误按 model 查映射都会暴露
+			name:           "内置 id 与 model 不同",
+			msgID:          "m-hy4flash-builtin",
+			reqIDForm:      wbReqIDValue,
+			requestModelID: "hy4flash-free",
+			model:          "hy4-flash-free",
+			modelsJSON:     `[{"id":"hy4flash-free","vendor":"Vendor A"},{"id":"hy4-flash-free","vendor":"Vendor B"}]`,
+			wantProvider:   "WorkBuddy",
+		},
+		{
+			// requestModelId 缺失（旧版日志）：来源不可判断，保持按 model 查映射
+			name:         "requestModelId 缺失",
+			envKey:       sharedEnvKey,
+			msgID:        "m-reqid-missing",
+			reqIDForm:    wbReqIDMissing,
+			model:        "deepseek-v4-pro",
+			modelsJSON:   `[{"id":"deepseek-v4-pro","vendor":"DeepSeek"}]`,
+			wantProvider: "DeepSeek",
+		},
+		{
+			// requestModelId 为 null：与缺失同等待遇，保持按 model 查映射
+			name:         "requestModelId 为 null",
+			envKey:       sharedEnvKey,
+			msgID:        "m-reqid-null",
+			reqIDForm:    wbReqIDNull,
+			model:        "deepseek-v4-pro",
+			modelsJSON:   `[{"id":"deepseek-v4-pro","vendor":"DeepSeek"}]`,
+			wantProvider: "DeepSeek",
+		},
+		{
+			// requestModelId 为空串：与缺失同等待遇，保持按 model 查映射
+			name:         "requestModelId 为空串",
+			envKey:       sharedEnvKey,
+			msgID:        "m-reqid-empty",
+			reqIDForm:    wbReqIDEmpty,
+			model:        "deepseek-v4-pro",
+			modelsJSON:   `[{"id":"deepseek-v4-pro","vendor":"DeepSeek"}]`,
+			wantProvider: "DeepSeek",
+		},
+	}
+
+	// 按 envKey 分组构建采集环境：同组场景合并进同一会话文件（每场景一条消息，
+	// id 与时间戳互不相同），models.json 取组内第一个场景的条目。
+	envKeys := []string{}
+	grouped := map[string][]providerOriginCase{}
+	for _, tc := range cases {
+		key := tc.envKey
+		if key == "" {
+			key = tc.name
+		}
+		if _, ok := grouped[key]; !ok {
+			envKeys = append(envKeys, key)
+		}
+		grouped[key] = append(grouped[key], tc)
+	}
+
+	messagesByEnv := map[string]map[string]model.Message{}
+	for _, key := range envKeys {
+		tcs := grouped[key]
+		var jsonl strings.Builder
+		for i, tc := range tcs {
+			ts := wbTS(2025, 6, 8) + int64(i)*1000
+			jsonl.WriteString(wbUsageLineWithRequestModelID(ts, tc.msgID, tc.reqIDForm, tc.requestModelID, tc.model, 100, 50, 10))
+			jsonl.WriteString("\n")
+		}
+		env := newWBTestEnv(t, defaultWBMetas("sess-reqorigin"),
+			map[string]string{"dir/sess-reqorigin": jsonl.String()})
+		os.WriteFile(filepath.Join(env.root, "models.json"), []byte(tcs[0].modelsJSON), 0644)
+
+		result, err := NewWorkBuddyCollector(env.cfg()).Collect(context.Background(), CollectRequest{}, slog.Default())
+		if err != nil {
+			t.Fatalf("Collect(%s) failed: %v", key, err)
+		}
+		byID := make(map[string]model.Message, len(result.Messages))
+		for _, m := range result.Messages {
+			byID[m.ID] = m
+		}
+		messagesByEnv[key] = byID
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			key := tc.envKey
+			if key == "" {
+				key = tc.name
+			}
+			byID, ok := messagesByEnv[key]
+			if !ok {
+				t.Fatalf("环境 %q 未构建", key)
+			}
+			m, ok := byID[tc.msgID]
+			if !ok {
+				t.Fatalf("消息 %q 未采集到: %v", tc.msgID, byID)
+			}
+			if got := m.Provider; got != tc.wantProvider {
+				t.Errorf("Provider = %q, want %q", got, tc.wantProvider)
+			}
+			// model 列与归因路径无关，始终等于会话日志原始 model 值
+			if got := m.Model; got != tc.model {
+				t.Errorf("Model = %q, want %q (保留日志原始值)", got, tc.model)
+			}
+		})
+	}
+}
+
+// TestParseWorkBuddyJSONL_RequestModelId 锁定解析层对 providerData.requestModelId
+// 的取值：有值原样保留（含前缀），缺失、null 或空串归零值。
+// 这里只验证解析不丢不改该字段；去前缀与供应商归因由采集阶段按来源判定。
+func TestParseWorkBuddyJSONL_RequestModelId(t *testing.T) {
+	// 五种日志形态按顺序各写一条带 usage 的 assistant 消息；model 刻意取不同值，
+	// 确认 Model 列始终等于日志原始 model 而非 requestModelId。
+	cases := []struct {
+		name     string
+		reqIDKey string // providerData 内 requestModelId 键的原始 JSON 片段，空串表示不带该键
+		model    string
+		want     string // 期望解析出的 RequestModelID
+	}{
+		{name: "带 custom-local: 前缀", reqIDKey: `"requestModelId":"custom-local:deepseek-v4.1-flash",`, model: "deepseek-v4.1-flash", want: "custom-local:deepseek-v4.1-flash"},
+		{name: "有值不带前缀", reqIDKey: `"requestModelId":"deepseek-v4.1-flash",`, model: "deepseek-v4.1-flash", want: "deepseek-v4.1-flash"},
+		{name: "键缺失", reqIDKey: "", model: "glm-5.3-flash", want: ""},
+		{name: "null", reqIDKey: `"requestModelId":null,`, model: "glm-5.3-flash", want: ""},
+		{name: "空串", reqIDKey: `"requestModelId":"",`, model: "hy4-flash-free", want: ""},
+	}
+
+	var content strings.Builder
+	for i, tc := range cases {
+		fmt.Fprintf(&content, `{"id":"msg-%02d","timestamp":%d,"role":"assistant","sessionId":"sess-001","cwd":"/path","providerData":{%s"model":%q,"usage":{"inputTokens":100,"outputTokens":50}}}`+"\n",
+			i+1, 1749312000000+int64(i)*60000, tc.reqIDKey, tc.model)
+	}
+	path := writeJSONL(t, content.String())
+
+	messages, _, _, err := parseWorkBuddyJSONL(path, slog.Default())
+	if err != nil {
+		t.Fatalf("parseWorkBuddyJSONL failed: %v", err)
+	}
+	if len(messages) != len(cases) {
+		t.Fatalf("expected %d messages, got %d", len(cases), len(messages))
+	}
+	for i, tc := range cases {
+		m := messages[i]
+		if m.RequestModelID != tc.want {
+			t.Errorf("messages[%d](%s).RequestModelID = %q, want %q", i, tc.name, m.RequestModelID, tc.want)
+		}
+		if m.Model != tc.model {
+			t.Errorf("messages[%d](%s).Model = %q, want %q (日志原始 model)", i, tc.name, m.Model, tc.model)
+		}
+	}
+}

@@ -22,7 +22,11 @@ const currentSchemaVersion = 8
 
 // ParserVersion 是 JSONL 解析/映射逻辑的版本号（file_scan_log.parser_version）。
 // 任何影响 JSONL 采集产出语义的解析/映射修复都必须递增此值：跳过门按版本整表
-// 失效，升级后全部文件重读一次（幂等 upsert 安全）。v2（2026-11-05）：Codex
+// 失效，升级后全部文件重读一次（幂等 upsert 安全）。
+// 递增只对参与跳过门的客户端（见 engine.scanGateSupported）生效；不参与门的
+// 客户端（WorkBuddy、AutoClaw）每次启动本就全量重扫，其映射修复不递增
+// （先例 bcdb4fb）。
+// v2（2026-11-05）：Codex
 // 会话解析新增子代理家族标记（session_meta 的 parent_thread_id 写入
 // sessions/messages.agent_parent_id），历史 rollout 必须重读才能补齐父关系，
 // 否则家族归因对历史子代理永久缺失。v3（2026-11-16）：Claude 子代理会话转为

@@ -486,9 +486,35 @@ func workBuddyPlanFor(metaMap map[string]workbuddySessionMeta, sessionID, jsonlC
 	return plan, nil
 }
 
+// workBuddyCustomLocalModelPrefix 是会话日志 providerData.requestModelId 中
+// 用户本地自定义模型请求的固定前缀，前缀之后就是 models.json 的条目 id；
+// 内置模型与企业网关模型（custom: 等）不带该前缀。
+const workBuddyCustomLocalModelPrefix = "custom-local:"
+
+// workBuddyProvider 判定单条消息的供应商：先按请求来源，再查 models.json。
+// requestModelId 有值但不带 custom-local: 前缀时不查映射——内置模型与自定义
+// 条目的短 id 可能同名，按 model 查会误归；带前缀时用去前缀的 id 查，缺失或
+// 空串时沿用按 model 查的旧行为。查找链：精确键 → 小写兜底键，查不到归 WorkBuddy。
+func workBuddyProvider(modelID, requestModelID string, mapping map[string]string) string {
+	if requestModelID != "" {
+		if !strings.HasPrefix(requestModelID, workBuddyCustomLocalModelPrefix) {
+			return model.ClientWorkBuddy
+		}
+		modelID = strings.TrimPrefix(requestModelID, workBuddyCustomLocalModelPrefix)
+	}
+	if v := strings.TrimSpace(mapping[modelID]); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(mapping[strings.ToLower(modelID)]); v != "" {
+		return v
+	}
+	return model.ClientWorkBuddy
+}
+
 // workBuddyMessage 将单条解析消息转换为目标归属（client/project 来自会话计划）
 // 下的 model.Message。消息 directory 保留原始 JSONL cwd（消息级事实，不随会话
 // 计划改写）；provider 回退保持普通 client 名，不随 expert client 改名。
+// provider 先按 requestModelId 判定来源再查 models.json，见 workBuddyProvider。
 // total: usage.TotalTokens 原样保留，缺失时回退 input+output。
 // fresh = max(0, input - cache_read)（无 cache_create、无 reasoning）。
 func workBuddyMessage(fileSessionID string, in workbuddyParsedMessage, modelMapping map[string]string, plan WorkBuddySessionPlan) model.Message {
@@ -496,15 +522,7 @@ func workBuddyMessage(fileSessionID string, in workbuddyParsedMessage, modelMapp
 	if total == 0 {
 		total = in.InputTokens + in.OutputTokens
 	}
-	provider := strings.TrimSpace(modelMapping[in.Model])
-	if provider == "" {
-		// 会话日志中的模型 id 被客户端小写化时，用小写键兜底匹配 models.json 条目。
-		provider = strings.TrimSpace(modelMapping[strings.ToLower(in.Model)])
-	}
-	if provider == "" {
-		// WorkBuddy 的 models.json 可能不包含当前模型；客户端来源仍可确定。
-		provider = model.ClientWorkBuddy
-	}
+	provider := workBuddyProvider(in.Model, in.RequestModelID, modelMapping)
 	return model.Message{
 		ID:                in.ID,
 		SessionID:         fileSessionID,
@@ -602,10 +620,11 @@ type workbuddyMessage struct {
 	ProviderData *workbuddyProviderData `json:"providerData"`
 }
 
-// workbuddyProviderData 只解析 model 和 usage，其余字段忽略
+// workbuddyProviderData 只解析 model、requestModelId 和 usage，其余字段忽略
 type workbuddyProviderData struct {
 	Model            string          `json:"model"`
 	RequestModelName string          `json:"requestModelName"`
+	RequestModelID   string          `json:"requestModelId"`
 	Usage            *workbuddyUsage `json:"usage"`
 }
 
@@ -630,6 +649,7 @@ type workbuddyParsedMessage struct {
 	SessionID       string
 	Cwd             string
 	Model           string
+	RequestModelID  string
 	InputTokens     int64
 	OutputTokens    int64
 	TotalTokens     int64
@@ -715,14 +735,15 @@ func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.L
 
 		usage := msg.ProviderData.Usage
 		parsed := workbuddyParsedMessage{
-			ID:           msg.ID,
-			SessionID:    msg.SessionID,
-			Cwd:          msg.Cwd,
-			Model:        extractWorkBuddyModel(msg.ProviderData),
-			InputTokens:  usage.InputTokens,
-			OutputTokens: usage.OutputTokens,
-			TotalTokens:  usage.TotalTokens,
-			Timestamp:    msg.Timestamp,
+			ID:             msg.ID,
+			SessionID:      msg.SessionID,
+			Cwd:            msg.Cwd,
+			Model:          extractWorkBuddyModel(msg.ProviderData),
+			RequestModelID: msg.ProviderData.RequestModelID,
+			InputTokens:    usage.InputTokens,
+			OutputTokens:   usage.OutputTokens,
+			TotalTokens:    usage.TotalTokens,
+			Timestamp:      msg.Timestamp,
 		}
 		// cached_tokens：取 inputTokensDetails 第一个元素的 cached_tokens
 		// 实测 100% 存在；缺失时为 0
