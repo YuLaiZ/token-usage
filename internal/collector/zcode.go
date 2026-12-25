@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,9 @@ import (
 type ZCodeCollector struct {
 	cfg    *config.Config
 	dbPath string
+	// nowFunc 是采集时刻的系统时钟来源，用于判定持久化游标是否落在未来
+	// （系统时钟曾被回拨）。默认 time.Now；单测注入固定时钟以确定性复现回拨。
+	nowFunc func() time.Time
 }
 
 // NewZCodeCollector 从 cfg.ClientConfig("zcode").Paths["db"] 取库路径。
@@ -45,6 +49,23 @@ func (c *ZCodeCollector) Name() string {
 }
 
 func (c *ZCodeCollector) SyncSources() []string { return []string{SyncSourceZCodeModelUsage} }
+
+// SetNowFunc 替换时钟来源（nil 复位为 time.Now）。仅供单测注入固定时钟，
+// 复现「先在未来采集、再把时钟拨回」的回拨场景；生产装配不调用。
+func (c *ZCodeCollector) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	c.nowFunc = fn
+}
+
+// nowMS 返回当前时钟的毫秒值，与 completed_at / cursor_value 同单位。
+func (c *ZCodeCollector) nowMS() int64 {
+	if c.nowFunc == nil {
+		return time.Now().UnixMilli()
+	}
+	return c.nowFunc().UnixMilli()
+}
 
 // Collect 逐请求采集 completed model_usage。
 //
@@ -105,7 +126,18 @@ func (c *ZCodeCollector) Collect(ctx context.Context, req CollectRequest, logger
 	)
 
 	if req.Incremental {
-		msgs, metas, n, err := c.queryIncremental(ctx, db, cursor, providerMap, misses, logger)
+		// 未来游标检测：持久化游标 > 当前时钟，说明时钟曾被回拨（回拨前的轮询
+		// 把游标推到了回拨后的「未来」）。只把起点钳到 now 会跳过 [回拨时刻, now]
+		// 之间写入的行，故退回零值做一次幂等重扫（messages PK (client,id) + UPSERT
+		// 覆盖，重扫不重账），推进阶段只用 <= now 的行重建游标，使下一轮不再告警。
+		now := c.nowMS()
+		if cursor.Value > now {
+			logger.Warn("ZCode cursor ahead of system clock, rewinding for idempotent full rescan",
+				"client", c.Name(), "source", SyncSourceZCodeModelUsage,
+				"cursor_value", cursor.Value, "cursor_id", cursor.ID, "now", now)
+			cursor = model.SyncCursor{}
+		}
+		msgs, metas, n, err := c.queryIncremental(ctx, db, cursor, providerMap, misses, logger, now)
 		if err != nil {
 			return CollectResult{}, err
 		}
@@ -208,20 +240,22 @@ func (c *ZCodeCollector) queryRange(ctx context.Context, db *sql.DB, startMS, en
 		args = append(args, startMS, endMS)
 	}
 	query += ` ORDER BY m.completed_at,m.id`
-	return c.scanRows(ctx, db, query, args, providerMap, misses, logger, model.SyncCursor{})
+	// 全量/日期模式不推进持久化游标（NextCursors 仅在增量模式设置），不设上限。
+	return c.scanRows(ctx, db, query, args, providerMap, misses, logger, model.SyncCursor{}, math.MaxInt64)
 }
 
 // queryIncremental 执行增量复合游标查询：
 // completed_at>? OR (completed_at=? AND id>?)。
 // 没有新行时 next 保持输入 cursor，避免回退。
+// now 是本轮时钟毫秒值：游标推进只认 completed_at <= now 的行。
 func (c *ZCodeCollector) queryIncremental(ctx context.Context, db *sql.DB, cursor model.SyncCursor,
-	providerMap map[string]string, misses *providerMissStats, logger *slog.Logger) ([]model.Message, []zcodeSessionMeta, model.SyncCursor, error) {
+	providerMap map[string]string, misses *providerMissStats, logger *slog.Logger, now int64) ([]model.Message, []zcodeSessionMeta, model.SyncCursor, error) {
 	query := zcodeBaseSelect +
 		` WHERE m.status='completed'` +
 		` AND (m.completed_at>? OR (m.completed_at=? AND m.id>?))` +
 		` ORDER BY m.completed_at,m.id`
 	args := []any{cursor.Value, cursor.Value, cursor.ID}
-	return c.scanRows(ctx, db, query, args, providerMap, misses, logger, cursor)
+	return c.scanRows(ctx, db, query, args, providerMap, misses, logger, cursor, now)
 }
 
 // zcodeBaseSelect 逐行查询的列定义（不再 SUM/GROUP BY）。
@@ -249,8 +283,12 @@ type zcodeSessionMeta struct {
 
 // scanRows 扫描查询结果，逐行生成 Message，记录本批最大 (completed_at,id) 游标。
 // 没有新行时 next 保持传入的 init cursor，避免回退。
+// 游标推进只认 completed_at <= now 的行（含 Go 侧跳过的无效行）：时钟回拨后
+// 仍落在未来的行照常产出消息，但不得把游标推回未来，否则下一轮增量会跳过
+// [回拨时刻, now] 之间写入的新行。重扫（init 为零值）若无任何 <= now 的行，
+// next 保持零值，由 engine 无条件写回以清掉未来游标。
 func (c *ZCodeCollector) scanRows(ctx context.Context, db *sql.DB, query string, args []any,
-	providerMap map[string]string, misses *providerMissStats, logger *slog.Logger, init model.SyncCursor) ([]model.Message, []zcodeSessionMeta, model.SyncCursor, error) {
+	providerMap map[string]string, misses *providerMissStats, logger *slog.Logger, init model.SyncCursor, now int64) ([]model.Message, []zcodeSessionMeta, model.SyncCursor, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, model.SyncCursor{}, fmt.Errorf("查询 zcode model_usage 失败: %w", err)
@@ -292,7 +330,7 @@ func (c *ZCodeCollector) scanRows(ctx context.Context, db *sql.DB, query string,
 			return nil, nil, model.SyncCursor{}, fmt.Errorf("扫描 zcode 行失败: %w", err)
 		}
 		// 即使源行无效也跨过其复合键，避免增量轮询反复读取同一行。
-		if !hasNext || completedAt > next.Value || (completedAt == next.Value && id > next.ID) {
+		if completedAt <= now && (!hasNext || completedAt > next.Value || (completedAt == next.Value && id > next.ID)) {
 			next = model.SyncCursor{Value: completedAt, ID: id}
 			hasNext = true
 		}

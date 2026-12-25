@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,10 @@ type OpenCodeCollector struct {
 	cfg      *config.Config
 	dbPath   string
 	cacheDir string
+	// nowFunc 是采集时刻的系统时钟来源，用于判定 opencode_message 时间型游标
+	// 是否落在未来（系统时钟曾被回拨）。默认 time.Now；单测注入固定时钟以确定性
+	// 复现回拨。event（rowid）与 layout（0/1/2）游标不是时间型，不受其影响。
+	nowFunc func() time.Time
 }
 
 func NewOpenCodeCollector(cfg *config.Config) *OpenCodeCollector {
@@ -44,6 +49,23 @@ func NewOpenCodeCollector(cfg *config.Config) *OpenCodeCollector {
 
 func (c *OpenCodeCollector) Name() string {
 	return "opencode"
+}
+
+// SetNowFunc 替换时钟来源（nil 复位为 time.Now）。仅供单测注入固定时钟，
+// 复现「先在未来采集、再把时钟拨回」的回拨场景；生产装配不调用。
+func (c *OpenCodeCollector) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	c.nowFunc = fn
+}
+
+// nowMS 返回当前时钟的毫秒值，与 time_updated / cursor_value 同单位。
+func (c *OpenCodeCollector) nowMS() int64 {
+	if c.nowFunc == nil {
+		return time.Now().UnixMilli()
+	}
+	return c.nowFunc().UnixMilli()
 }
 
 // SyncSources 含布局标记内部键（opencode_layout）：读取走既有 GetSyncCursors
@@ -205,15 +227,29 @@ func (c *OpenCodeCollector) Collect(ctx context.Context, req CollectRequest, log
 	sessionInfos := make(map[string]ocSessionData)
 
 	// Phase 1: message 主源（布局分支）
+	//
+	// 时间型游标（opencode_message，time_updated 毫秒）回拨检测：持久化游标 > 当前
+	// 时钟说明系统时钟曾被回拨，回拨前的轮询把游标推到了回拨后的「未来」。只把
+	// 起点钳到 now 会跳过 [回拨时刻, now] 之间写入的行，故退回零值做一次幂等重扫
+	// （messages PK (client,id) + UPSERT 覆盖不重账），推进阶段只用 <= now 的行重建
+	// 游标。作用域严格限定 opencode_message：下方 event（rowid）与布局标记（0/1/2）
+	// 不是时间型游标，不参与判定也不被改写。
+	now := c.nowMS()
 	currentMessages := make(map[string]model.Message)
 	msgNext := req.Cursors[SyncSourceOpenCodeMessage] // 无新行时保持输入 cursor
-	var nextLayoutMark int64                          // 本轮成功后应持久化的布局标记；0 = 不写
+	if req.Incremental && msgNext.Value > now {
+		logger.Warn("OpenCode message cursor ahead of system clock, rewinding for idempotent full rescan",
+			"client", c.Name(), "source", SyncSourceOpenCodeMessage,
+			"cursor_value", msgNext.Value, "cursor_id", msgNext.ID, "now", now)
+		msgNext = model.SyncCursor{}
+	}
+	var nextLayoutMark int64 // 本轮成功后应持久化的布局标记；0 = 不写
 
 	switch {
 	case req.Incremental && len(req.Dates) == 0 && layout == ocLayoutV2 && layoutMark != ocLayoutMarkV2:
 		// ""×V2（旧版本游标无法证明历史已按 V2 覆盖）与 V1×V2（防迁移下调
 		// time_updated 跳行漏账）：全量兜底（V2 方向），游标重建、标记 V2。
-		msgs, n, err := scanOCV2MessagesFull(ctx, sourceTx, nil, providerMapping, sessionInfos, tables)
+		msgs, n, err := scanOCV2MessagesFull(ctx, sourceTx, nil, providerMapping, sessionInfos, tables, now)
 		if err != nil {
 			return CollectResult{}, err
 		}
@@ -224,7 +260,7 @@ func (c *OpenCodeCollector) Collect(ctx context.Context, req CollectRequest, log
 		// V2×V1（降级）：V1 全量兜底 + 游标重建 + 标记降级 V1。目标库可能只
 		// 经历过 V2 布局（""×V2 兜底轮不保证 V1 表全部行已入账），V1 侧可能
 		// 存在低于旧 V2 游标的未入账行，沿用 V2 游标会永久跳过它们。
-		msgs, n, err := scanOCMessagesIncremental(ctx, sourceTx, model.SyncCursor{}, providerMapping, sessionInfos)
+		msgs, n, err := scanOCMessagesIncremental(ctx, sourceTx, model.SyncCursor{}, providerMapping, sessionInfos, now)
 		if err != nil {
 			return CollectResult{}, err
 		}
@@ -235,14 +271,14 @@ func (c *OpenCodeCollector) Collect(ctx context.Context, req CollectRequest, log
 		// 正常增量（""×V1 / V1×V1 / V2×V2）。V2 增量常态主源仅扫
 		// session_message（V1 已冻结）。""×V1 成功后原子写入标记 V1。
 		if layout == ocLayoutV2 {
-			msgs, n, err := scanOCV2MessagesIncremental(ctx, sourceTx, msgNext, providerMapping, sessionInfos)
+			msgs, n, err := scanOCV2MessagesIncremental(ctx, sourceTx, msgNext, providerMapping, sessionInfos, now)
 			if err != nil {
 				return CollectResult{}, err
 			}
 			currentMessages = msgs
 			msgNext = n
 		} else {
-			msgs, n, err := scanOCMessagesIncremental(ctx, sourceTx, msgNext, providerMapping, sessionInfos)
+			msgs, n, err := scanOCMessagesIncremental(ctx, sourceTx, msgNext, providerMapping, sessionInfos, now)
 			if err != nil {
 				return CollectResult{}, err
 			}
@@ -257,7 +293,7 @@ func (c *OpenCodeCollector) Collect(ctx context.Context, req CollectRequest, log
 		// 不写布局标记、不推进任何游标（日期采集与初始化解耦）。V2 布局的
 		// 全量扫描路径含 V1 未迁移行兜底。
 		if layout == ocLayoutV2 {
-			msgs, _, err := scanOCV2MessagesFull(ctx, sourceTx, req.Dates, providerMapping, sessionInfos, tables)
+			msgs, _, err := scanOCV2MessagesFull(ctx, sourceTx, req.Dates, providerMapping, sessionInfos, tables, now)
 			if err != nil {
 				return CollectResult{}, err
 			}
@@ -466,19 +502,23 @@ func scanOCMessagesByDate(ctx context.Context, tx *sql.Tx, dates []string,
 }
 
 // scanOCMessagesIncremental 增量模式：按 (time_updated,id) 复合游标增量。
+// now 是本轮时钟毫秒值：游标推进只认 time_updated <= now 的行。
 func scanOCMessagesIncremental(ctx context.Context, tx *sql.Tx, cursor model.SyncCursor,
-	providerMapping map[string]string, sessionInfos map[string]ocSessionData,
+	providerMapping map[string]string, sessionInfos map[string]ocSessionData, now int64,
 ) (map[string]model.Message, model.SyncCursor, error) {
 	query := ocMessageBaseQuery + ` WHERE 1=1` + ocMessageFilters +
 		` AND (m.time_updated>? OR (m.time_updated=? AND m.id>?))` +
 		` ORDER BY m.time_updated,m.id`
 	args := []interface{}{cursor.Value, cursor.Value, cursor.ID}
-	return scanOCMessageRowsWithCursor(ctx, tx, query, args, providerMapping, sessionInfos, cursor)
+	return scanOCMessageRowsWithCursor(ctx, tx, query, args, providerMapping, sessionInfos, cursor, now)
 }
 
 // scanOCMessageRowsWithCursor 扫描行、转换、记录 (time_updated,id) 最大游标。
+// 游标推进只认 time_updated <= now 的行：时钟回拨后仍落在未来的行照常产出消息，
+// 但不得把游标推回未来，否则下一轮增量会跳过 [回拨时刻, now] 之间写入的新行。
+// 重扫（init 为零值）若无任何 <= now 的行，next 保持零值，由 engine 无条件写回。
 func scanOCMessageRowsWithCursor(ctx context.Context, q openCodeQueryer, query string, args []interface{},
-	providerMapping map[string]string, sessionInfos map[string]ocSessionData, init model.SyncCursor,
+	providerMapping map[string]string, sessionInfos map[string]ocSessionData, init model.SyncCursor, now int64,
 ) (map[string]model.Message, model.SyncCursor, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -504,7 +544,7 @@ func scanOCMessageRowsWithCursor(ctx context.Context, q openCodeQueryer, query s
 		// SQL 过滤已经确认该行是 completed assistant 且 tokens.total 非 NULL。
 		// 即使 JSON 内容随后因零 token 等原因被 Go 侧跳过，也要跨过该源行，
 		// 否则增量轮询会永久重复扫描同一尾行。
-		if timeUpdated > next.Value || (timeUpdated == next.Value && id > next.ID) {
+		if timeUpdated <= now && (timeUpdated > next.Value || (timeUpdated == next.Value && id > next.ID)) {
 			next = model.SyncCursor{Value: timeUpdated, ID: id}
 		}
 		var info openCodeInfo
@@ -539,10 +579,11 @@ func scanOCMessageRowsWithCursor(ctx context.Context, q openCodeQueryer, query s
 }
 
 // scanOCMessageRows 不带游标扫描（CLI 模式与批量回查共用）。
+// 返回的游标不被调用方使用，不设时钟上限。
 func scanOCMessageRows(ctx context.Context, q openCodeQueryer, query string, args []interface{},
 	providerMapping map[string]string, sessionInfos map[string]ocSessionData,
 ) (map[string]model.Message, error) {
-	msgs, _, err := scanOCMessageRowsWithCursor(ctx, q, query, args, providerMapping, sessionInfos, model.SyncCursor{})
+	msgs, _, err := scanOCMessageRowsWithCursor(ctx, q, query, args, providerMapping, sessionInfos, model.SyncCursor{}, math.MaxInt64)
 	return msgs, err
 }
 

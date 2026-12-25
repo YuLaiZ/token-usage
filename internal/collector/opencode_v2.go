@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -206,8 +207,11 @@ func ocV2DateFilter(dates []string) (string, []interface{}) {
 // null 时按上游官方聚合公式回退（openCodeTokens.derivedTotal）；键存在时
 // 直取源报值（值为 0 亦落账，源报零值合同）。
 // 游标推进与 V1 对称：扫描行即推进，Go 侧跳过不回退游标。
+// now 是本轮时钟毫秒值：游标推进只认 time_updated <= now 的行（时钟回拨后仍
+// 落在未来的行照常产出，但不得把游标推回未来）；重扫（init 为零值）若无任何
+// <= now 的行，next 保持零值，由 engine 无条件写回。
 func scanOCV2MessageRows(ctx context.Context, q openCodeQueryer, query string, args []interface{},
-	providerMapping map[string]string, sessionInfos map[string]ocSessionData, init model.SyncCursor,
+	providerMapping map[string]string, sessionInfos map[string]ocSessionData, init model.SyncCursor, now int64,
 ) (map[string]model.Message, model.SyncCursor, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -229,7 +233,7 @@ func scanOCV2MessageRows(ctx context.Context, q openCodeQueryer, query string, a
 		); err != nil {
 			return nil, model.SyncCursor{}, fmt.Errorf("扫描 OpenCode session_message 行失败: %w", err)
 		}
-		if timeUpdated > next.Value || (timeUpdated == next.Value && id > next.ID) {
+		if timeUpdated <= now && (timeUpdated > next.Value || (timeUpdated == next.Value && id > next.ID)) {
 			next = model.SyncCursor{Value: timeUpdated, ID: id}
 		}
 		var info openCodeInfo
@@ -276,21 +280,22 @@ func scanOCV2MessageRows(ctx context.Context, q openCodeQueryer, query string, a
 
 // scanOCV2MessagesIncremental 增量常态：主源仅扫 session_message（V1 已冻结）。
 func scanOCV2MessagesIncremental(ctx context.Context, tx *sql.Tx, cursor model.SyncCursor,
-	providerMapping map[string]string, sessionInfos map[string]ocSessionData,
+	providerMapping map[string]string, sessionInfos map[string]ocSessionData, now int64,
 ) (map[string]model.Message, model.SyncCursor, error) {
 	query := ocV2MessageBaseQuery + ` WHERE m.type IN ('assistant','compaction')` + ocV2TerminalFilter +
 		` AND (m.time_updated>? OR (m.time_updated=? AND m.id>?))` +
 		` ORDER BY m.time_updated,m.id`
 	args := []interface{}{cursor.Value, cursor.Value, cursor.ID}
-	return scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, cursor)
+	return scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, cursor, now)
 }
 
 // scanOCV2MessagesFull 全量扫描路径（布局兜底轮与 CLI Dates/全量模式）：
 // V2 全量（零游标重建）+ V1 未迁移行兜底扫描合并（V2 优先，同 id 不双计）。
 // V1 兜底仅在 message 表存在时执行（V2 布局下 V1 表可能已被上游清理）。
 // 返回的 message 游标只从 V2 侧扫描重建（V1 兜底不是该布局的游标来源）。
+// now 是本轮时钟毫秒值：重建的游标只由 time_updated <= now 的 V2 行构成。
 func scanOCV2MessagesFull(ctx context.Context, tx *sql.Tx, dates []string,
-	providerMapping map[string]string, sessionInfos map[string]ocSessionData, tables ocTablePresence,
+	providerMapping map[string]string, sessionInfos map[string]ocSessionData, tables ocTablePresence, now int64,
 ) (map[string]model.Message, model.SyncCursor, error) {
 	query := ocV2MessageBaseQuery + ` WHERE m.type IN ('assistant','compaction')` + ocV2TerminalFilter
 	var args []interface{}
@@ -300,7 +305,7 @@ func scanOCV2MessagesFull(ctx context.Context, tx *sql.Tx, dates []string,
 		args = dateArgs
 	}
 	query += ` ORDER BY m.time_updated,m.id`
-	v2Msgs, next, err := scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, model.SyncCursor{})
+	v2Msgs, next, err := scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, model.SyncCursor{}, now)
 	if err != nil {
 		return nil, model.SyncCursor{}, err
 	}
@@ -344,6 +349,7 @@ func scanOCV1Unmigrated(ctx context.Context, tx *sql.Tx, dates []string,
 // batchLookupOCV2Messages 是 batchLookupOCV2 的 V2 布局形态：按 message ID 分块
 // （500）回查 session_message 主表（同事务）。不加 type/终态 SQL 过滤；Go 侧
 // 过滤（含 total 回退）由 scanOCV2MessageRows 承担（与 V1 回查对称）。
+// 返回的游标不被调用方使用，不设时钟上限。
 func batchLookupOCV2Messages(ctx context.Context, tx *sql.Tx, ids []string,
 	providerMapping map[string]string, sessionInfos map[string]ocSessionData,
 ) (map[string]model.Message, error) {
@@ -359,7 +365,7 @@ func batchLookupOCV2Messages(ctx context.Context, tx *sql.Tx, ids []string,
 		for i, id := range chunk {
 			args[i] = id
 		}
-		msgs, _, err := scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, model.SyncCursor{})
+		msgs, _, err := scanOCV2MessageRows(ctx, tx, query, args, providerMapping, sessionInfos, model.SyncCursor{}, math.MaxInt64)
 		if err != nil {
 			return nil, err
 		}

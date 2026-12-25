@@ -999,19 +999,28 @@ func TestOpenCodeCollector_IncrementalNextCursorHoldsOnNoNewRows(t *testing.T) {
 	})
 
 	c := newTestOpenCodeCollector(t, dbPath, "../../testdata")
+	// 正常无新行（cursor <= now）：游标不退、不告警。未来游标回拨恢复见
+	// opencode_clock_test.go。
+	c.SetNowFunc(ocFixedClock(ocDateMS(2026, 7, 1, 12, 0)))
+	h := &warnCaptureHandler{}
 	inMsg := model.SyncCursor{Value: 1000, ID: "msg-x"}
 	inEvt := model.SyncCursor{Value: 2000, ID: "evt-x"}
-	res := ocCollect(t, c, CollectRequest{
+	res, err := c.Collect(context.Background(), CollectRequest{
 		Incremental: true,
 		Cursors: map[string]model.SyncCursor{
 			SyncSourceOpenCodeMessage: inMsg,
 			SyncSourceOpenCodeEvent:   inEvt,
 		},
-	})
+	}, slog.New(h))
+	if err != nil {
+		t.Fatalf("Collect 失败: %v", err)
+	}
 	// 无新行时应保持输入 cursor，不回退
 	if res.NextCursors[SyncSourceOpenCodeMessage] != inMsg {
 		t.Errorf("message cursor 应保持输入值，实际 %+v", res.NextCursors[SyncSourceOpenCodeMessage])
 	}
 	// event：输入 cursor rowid=2000 但库空 → 哨兵校验通过（sql.ErrNoRows 视为 false → reset）
 	// 空 event 表时 highWater 为零值；保持零值
+	// cursor <= now：正常增量不产生回拨告警
+	assertOCNoWarn(t, h)
 }

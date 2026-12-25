@@ -595,7 +595,8 @@ func TestZCodeCollector_NextCursorIsLastBatchMax(t *testing.T) {
 	}
 }
 
-// 行为 补充：增量模式下没有新行时 NextCursor 必须保持输入 cursor，避免回退。
+// 正常无新行（cursor <= now）：游标不退、不告警。未来游标回拨恢复见
+// TestZCodeCollector_FutureCursor* 系列（zcode_clock_test.go）。
 func TestZCodeCollector_NextCursorHoldsOnNoNewRows(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "db.sqlite")
@@ -612,22 +613,31 @@ func TestZCodeCollector_NextCursorHoldsOnNoNewRows(t *testing.T) {
 	})
 
 	c := newTestZCodeCollector(t, dbPath)
+	// 注入固定时钟 now=base+1h，保证 cursor.Value < now（正常路径），消除对真实
+	// 系统时钟的依赖：此前 inCursor.Value=base+99999 是否已越过真实 now 取决于运行时刻。
+	// base 是毫秒，time.Hour 是纳秒，相加前先换算单位。
+	now := base + int64(time.Hour/time.Millisecond)
+	c.SetNowFunc(func() time.Time { return time.UnixMilli(now) })
 	inCursor := model.SyncCursor{Value: base + 99999, ID: "zzz-future"}
+	h := &warnCaptureHandler{}
 	r, err := c.Collect(context.Background(), CollectRequest{
 		Incremental: true,
 		Cursors:     map[string]model.SyncCursor{SyncSourceZCodeModelUsage: inCursor},
-	}, slog.Default())
+	}, slog.New(h))
 	if err != nil {
 		t.Fatalf("Collect 失败: %v", err)
 	}
 	if len(r.Messages) != 0 {
-		t.Fatalf("cursor 在未来，期望 0 条新行，实际 %d", len(r.Messages))
+		t.Fatalf("cursor 在数据之后，期望 0 条新行，实际 %d", len(r.Messages))
+	}
+	if len(h.records) != 0 {
+		t.Fatalf("cursor.Value <= now 属正常路径，不应告警，实际 %d 条 Warn", len(h.records))
 	}
 	cur, ok := r.NextCursors[SyncSourceZCodeModelUsage]
 	if !ok {
 		t.Fatalf("增量模式应设置 NextCursors")
 	}
-	if cur.Value != inCursor.Value || cur.ID != inCursor.ID {
+	if cur != inCursor {
 		t.Errorf("无新行时 NextCursor 回退: got {%d,%q}, want 保持 {%d,%q}",
 			cur.Value, cur.ID, inCursor.Value, inCursor.ID)
 	}
