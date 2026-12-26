@@ -63,6 +63,8 @@ func chunkStringSlice(all []string, size int, fn func(chunk []string) error) err
 
 // WorkBuddyFamilyMessages 读取指定会话在家族粗筛下的全部 messages 行
 // （按 session_id/client/id 升序，供确定性合并）。返回行已通过 client 严格校验。
+// agent_parent_id 一并读出：家族合并会删行重写，不读出就会把子代理消息的父
+// 关系清空。
 func WorkBuddyFamilyMessages(ctx context.Context, q dbtx, sessionIDs []string) ([]model.Message, error) {
 	var out []model.Message
 	err := chunkStringSlice(sessionIDs, workBuddyFamilyChunk, func(chunk []string) error {
@@ -78,7 +80,8 @@ func WorkBuddyFamilyMessages(ctx context.Context, q dbtx, sessionIDs []string) (
 			SELECT id, session_id, client, date, ts, model, provider,
 			       router_provider, router_model, router_name, directory, project,
 			       input_tokens, fresh_input_tokens, output_tokens, cache_read_tokens,
-			       cache_create_tokens, reasoning_tokens, total_tokens
+			       cache_create_tokens, reasoning_tokens, total_tokens,
+			       agent_parent_id
 			FROM messages
 			WHERE session_id IN (%s) AND %s
 			ORDER BY session_id, client, id`,
@@ -95,6 +98,7 @@ func WorkBuddyFamilyMessages(ctx context.Context, q dbtx, sessionIDs []string) (
 				&m.RouterProvider, &m.RouterModel, &m.RouterName, &m.Directory, &m.Project,
 				&m.InputTokens, &m.FreshInputTokens, &m.OutputTokens, &m.CacheReadTokens,
 				&m.CacheCreateTokens, &m.ReasoningTokens, &m.TotalTokens,
+				&m.AgentParentID,
 			); err != nil {
 				return fmt.Errorf("扫描 WorkBuddy 家族 messages 失败: %w", err)
 			}
@@ -123,7 +127,8 @@ func WorkBuddyFamilyMessages(ctx context.Context, q dbtx, sessionIDs []string) (
 // WorkBuddyFamilySessions 读取指定会话在家族粗筛下的全部 sessions 行
 // （按 id/client 升序）。返回行已通过 client 严格校验。title_source/
 // title_index_ts 是 Codex 专用列，WorkBuddy 家族行不读取（合并走通用
-// upsertSessionMetaSQL，不触碰该列）。
+// upsertSessionMetaSQL，不触碰该列）。agent_parent_id 一并读出，理由同
+// WorkBuddyFamilyMessages。
 func WorkBuddyFamilySessions(ctx context.Context, q dbtx, sessionIDs []string) ([]model.Session, error) {
 	var out []model.Session
 	err := chunkStringSlice(sessionIDs, workBuddyFamilyChunk, func(chunk []string) error {
@@ -136,7 +141,7 @@ func WorkBuddyFamilySessions(ctx context.Context, q dbtx, sessionIDs []string) (
 		// 占位符顺序与 SQL 一致：IN 的 id 在前，家族过滤的普通 client 名最后。
 		args = append(args, model.ClientWorkBuddy)
 		query := fmt.Sprintf(`
-			SELECT id, client, directory, project, title, parent_id, first_ts, last_ts
+			SELECT id, client, directory, project, title, parent_id, first_ts, last_ts, agent_parent_id
 			FROM sessions
 			WHERE id IN (%s) AND %s
 			ORDER BY id, client`,
@@ -151,6 +156,7 @@ func WorkBuddyFamilySessions(ctx context.Context, q dbtx, sessionIDs []string) (
 			if err := rows.Scan(
 				&s.ID, &s.Client, &s.Directory, &s.Project, &s.Title, &s.ParentID,
 				&s.FirstTS, &s.LastTS,
+				&s.AgentParentID,
 			); err != nil {
 				return fmt.Errorf("扫描 WorkBuddy 家族 sessions 失败: %w", err)
 			}

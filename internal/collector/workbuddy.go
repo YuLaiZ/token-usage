@@ -38,6 +38,120 @@ func (c *WorkBuddyCollector) SyncSources() []string { return nil }
 // 是旧话题标题（如「卫生间下雨渗水原因排查」），不能透传。
 const workBuddyAssistantTitle = "本地助理"
 
+// WorkBuddy 子代理日志的受控布局：<项目>/<父会话>/subagents/agent-<hex>.jsonl，
+// 比主会话日志（<项目>/<会话>.jsonl）深一层。只在这一个已知布局受控进入，
+// 不递归更深层（如 subagents/agent-xxx/tool-results/*.jsonl）。
+const (
+	workBuddySubAgentDirName    = "subagents"
+	workBuddySubAgentFilePrefix = "agent-"
+)
+
+// workBuddySubAgentPath 判定 projects_dir 下的相对路径（slash 分隔）是否为合法
+// 子代理日志：恰好四段 <项目>/<父会话>/subagents/<文件名>.jsonl 且文件名以
+// agent- 开头。合法时返回项目目录名与父会话 ID（subagents 的父目录名）。全扫
+// 的受控进入、ChangedFile 校验与 watcher 判定共用本函数，不各写一套。
+func workBuddySubAgentPath(rel string) (project, parentSessionID string, ok bool) {
+	rel = filepath.ToSlash(rel)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", "", false
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] != workBuddySubAgentDirName {
+		return "", "", false
+	}
+	if !isWorkBuddySubAgentFileName(parts[3]) {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+// isWorkBuddySubAgentFileName 报告文件名是否为 agent-<hex>.jsonl 形态。
+func isWorkBuddySubAgentFileName(name string) bool {
+	return strings.HasPrefix(name, workBuddySubAgentFilePrefix) && strings.HasSuffix(name, ".jsonl") &&
+		len(name) > len(workBuddySubAgentFilePrefix)+len(".jsonl")
+}
+
+// isWorkBuddyMainSessionRelPath 报告 projects_dir 下的相对路径是否为两层主会话
+// 日志 <项目>/<文件名>.jsonl（与全扫对项目目录直接子文件的口径一致）。
+func isWorkBuddyMainSessionRelPath(rel string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return len(parts) == 2 && parts[0] != "" && filepath.Ext(parts[1]) == ".jsonl"
+}
+
+// workBuddyRelInRoot 报告相对路径是否严格位于根之下（根自身与根外均不算）。
+func workBuddyRelInRoot(rel string) bool {
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// workBuddyProjectsRoots 返回 projectsDir 的判定根：绝对 Clean 形态；根本身是
+// 符号链接时追加解析后的真实路径（watcher 事件可能按真实路径产生）。
+func workBuddyProjectsRoots(projectsDir string) []string {
+	if projectsDir == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(projectsDir)
+	if err != nil {
+		abs = projectsDir
+	}
+	abs = filepath.Clean(abs)
+	roots := []string{abs}
+	if fi, lerr := os.Lstat(abs); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil && resolved != abs {
+			roots = append(roots, resolved)
+		}
+	}
+	return roots
+}
+
+// workBuddyRelPath 返回 path 相对于 projectsDir 的相对路径（两侧先 Abs/Clean），
+// path 不在 projectsDir 之下时 ok=false。
+func workBuddyRelPath(projectsDir, path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	absPath = filepath.Clean(absPath)
+	for _, root := range workBuddyProjectsRoots(projectsDir) {
+		rel, err := filepath.Rel(root, absPath)
+		if err == nil && workBuddyRelInRoot(rel) {
+			return rel, true
+		}
+	}
+	return "", false
+}
+
+// WorkBuddyCollectableJSONLPath 报告 path 是否为 WorkBuddy 可采集的会话日志：
+// 位于 projectsDir 之下，且是两层主会话日志 <项目>/<文件名>.jsonl 或合法子代理
+// 日志（workBuddySubAgentPath）。全扫之外的入口（ChangedFile 校验、watcher 事件
+// 判定）共用本函数，保证各入口对「哪些文件是会话日志」口径一致；其他深度与
+// 非 agent- 前缀的三级文件一律不属于采集范围。
+func WorkBuddyCollectableJSONLPath(projectsDir, path string) bool {
+	if projectsDir == "" || path == "" {
+		return false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	absPath = filepath.Clean(absPath)
+	for _, root := range workBuddyProjectsRoots(projectsDir) {
+		rel, err := filepath.Rel(root, absPath)
+		if err != nil || !workBuddyRelInRoot(rel) {
+			continue
+		}
+		if isWorkBuddyMainSessionRelPath(rel) {
+			return true
+		}
+		if _, _, ok := workBuddySubAgentPath(rel); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // WorkBuddyMetadataErrPrefix 是 WorkBuddy 元数据/暂缓错误的固定可识别片段：
 // 进入 collection_errors.message 后，完整无日期复核成功时按该片段解决
 // （db.ResolveWorkBuddyErrorsByMessagePattern），不受登记日期限制。engine 侧
@@ -52,8 +166,14 @@ const WorkBuddyMetadataErrPrefix = "workbuddy metadata failed:"
 // 装饰字段失败仍采 token」的降级）；单会话元数据未命中或无效时该会话暂缓
 // （消息与计划都不产出、经 PartialErr 报告保留重试），其他成功会话正常落库。
 // 源库已标记删除且 JSONL 为零字节的残留可直接跳过。
-// req.ChangedFile 非空时只扫描该文件；无日期、无 ChangedFile 请求的计划覆盖
-// 全部有效元数据会话（含仅历史库数据的会话，供 engine 刷新历史归属）。
+// 子代理日志（<项目>/<父会话>/subagents/agent-*.jsonl）按同样规则采为独立会话：
+// 会话 ID 取行内首个非空 sessionId（全文件都没有时为文件名），归属继承父会话
+// 计划，父会话元数据无效时整组暂缓；messages/sessions 的 agent_parent_id 指向
+// 父会话，不并入父会话消息。
+// req.ChangedFile 非空时只扫描该文件，且该文件必须是 projects_dir 下的两层主
+// 会话日志或合法子代理日志，否则直接返回空结果、不计错误；无日期、无
+// ChangedFile 请求的计划覆盖全部有效元数据会话（含仅历史库数据的会话，供
+// engine 刷新历史归属）。
 func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, logger *slog.Logger) (CollectResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -98,10 +218,18 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 	// 2. 文件列表：ChangedFile 优先（daemon 增量），否则扫描 projects 目录。
 	// projects_dir 为空且无 ChangedFile 时 files 为空：这是合法的「仅历史刷新」
 	// 形态——计划仍按元数据与用量库家族行构造，不在 db 检查前静默返回。
+	projectsDir := clientCfg.Paths["projects_dir"]
 	var files []string
-	if req.ChangedFile != "" {
+	switch {
+	case req.ChangedFile != "":
+		// ChangedFile 必须位于 projects_dir 下且为两层主会话日志或合法子代理
+		// 日志（与全扫同一判定）。其他路径（tool-results/、非 agent- 前缀的
+		// 三级文件、根外文件等）不属于采集范围：直接返回空结果、不计错误。
+		if !WorkBuddyCollectableJSONLPath(projectsDir, req.ChangedFile) {
+			return CollectResult{}, nil
+		}
 		files = []string{req.ChangedFile}
-	} else if projectsDir := clientCfg.Paths["projects_dir"]; projectsDir != "" {
+	case projectsDir != "":
 		files, err = scanWorkBuddyJSONLContext(ctx, projectsDir)
 		if err != nil {
 			return CollectResult{}, fmt.Errorf("扫描 WorkBuddy JSONL 失败: %w", err)
@@ -111,7 +239,7 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 	// 3. 加载 models.json（model 短 id -> vendor）；仅在确有文件要解析时读取。
 	var modelMapping map[string]string
 	if len(files) > 0 {
-		workbuddyDir := filepath.Dir(clientCfg.Paths["projects_dir"])
+		workbuddyDir := filepath.Dir(projectsDir)
 		modelMapping, err = loadWorkBuddyModelsMapping(workbuddyDir)
 		if err != nil {
 			return CollectResult{}, fmt.Errorf("加载 models.json 失败: %w", err)
@@ -156,9 +284,19 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 			return result, err
 		}
 
-		// fileSessionID 来自文件名（去 .jsonl），作为 SessionID 与元数据关联键。
-		// 在解析前提取：文件级失败（打开/读取终止性错误）也要按会话粒度暂缓。
+		// fileSessionID 来自文件名（去 .jsonl）：主会话的 SessionID 与元数据关联键；
+		// 子代理日志的标题兜底与解析失败时的暂缓键。在解析前提取：文件级失败
+		// （打开/读取终止性错误）也要按会话粒度暂缓。
 		fileSessionID := strings.TrimSuffix(filepath.Base(file), ".jsonl")
+		// 路径形态分流：合法子代理日志（<项目>/<父会话>/subagents/agent-*.jsonl）
+		// 以 subagents 的父目录名为父会话 ID，其余按主会话处理。
+		var subAgent workBuddySubAgentRef
+		if rel, inRoot := workBuddyRelPath(projectsDir, file); inRoot {
+			if _, parentID, ok := workBuddySubAgentPath(rel); ok {
+				subAgent = workBuddySubAgentRef{parentSessionID: parentID, fileSessionID: fileSessionID}
+			}
+		}
+		isSubAgent := subAgent.parentSessionID != ""
 
 		before := fsident.SnapshotOfFile(file)
 		if skipGateHit(req.SkipGate, file, before) {
@@ -203,13 +341,34 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 
 		// 会话计划：元数据未命中或无效时该会话整体暂缓——本轮不产出消息、
 		// 会话与计划（不区分已有/新增消息做猜测写入），经文件失败状态与
-		// PartialErr 报告，保留重试机会。
-		plan, planErr := workBuddyPlanFor(metaMap, fileSessionID, fileCwd, home)
+		// PartialErr 报告，保留重试机会。子代理以父会话元数据为准，同样暂缓；
+		// 身份冲突（同一文件多个不同 sessionId、最终 sessionID 撞源库主会话）
+		// 也按该语义整组暂缓，见 workBuddySubAgentIdentityErr。
+		// 会话 ID：主会话取文件名；子代理取行内首个非空 sessionId，全文件都没
+		// 有时兜底为文件名（agent-<hex>）。
+		sessionID := fileSessionID
+		if isSubAgent && parsed.hints.firstSessionID != "" {
+			sessionID = parsed.hints.firstSessionID
+		}
+		subAgent.sessionID = sessionID
+
+		var plan WorkBuddySessionPlan
+		var planErr error
+		if isSubAgent {
+			// 身份冲突先于归属判定：命中即整组暂缓（PartialErr 经下方统一
+			// 分支报告）。全扫（即便本轮缺失被撞主会话的日志）与 ChangedFile
+			// 增量共用同一判定，不以主会话 ID 产出任何行。
+			if planErr = workBuddySubAgentIdentityErr(parsed.hints, sessionID, metaMap, deletedIDs); planErr == nil {
+				plan, planErr = workBuddySubAgentPlan(metaMap, subAgent, parsed.hints.firstUserText, fileCwd, home)
+			}
+		} else {
+			plan, planErr = workBuddyPlanFor(metaMap, sessionID, fileCwd, home)
+		}
 		if planErr != nil {
 			status.Err = planErr
 			result.FileStatuses = append(result.FileStatuses, status)
 			result.PartialErr = errors.Join(result.PartialErr, fmt.Errorf("%s: %w", file, planErr))
-			o := getOutcome(fileSessionID)
+			o := getOutcome(sessionID)
 			o.deferred = true
 			if o.deferErr == nil {
 				o.deferErr = planErr
@@ -236,22 +395,23 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 			if len(req.Dates) > 0 && !dateSet[date] {
 				continue
 			}
-			hitMessages = append(hitMessages, workBuddyMessage(fileSessionID, pm, modelMapping, plan))
+			hitMessages = append(hitMessages, workBuddyMessage(sessionID, pm, modelMapping, plan))
 		}
 
 		plan.FirstTS = firstTS
 		plan.LastTS = lastTS
 		plan.HasJSONL = true
-		o := getOutcome(fileSessionID)
+		o := getOutcome(sessionID)
 		if o.hasPlan {
 			// 同一 session 的多份成功文件：目标（client/directory/project/title）
 			// 必须一致——源库 cwd 为空时 directory 依赖各文件的 fileCwd，可能
 			// 产出相互矛盾的目标。矛盾即整会话暂缓（方案：同批相互矛盾的
 			// 目标不进入成功计划），其他有效会话不受影响。
 			if o.plan.Client != plan.Client || o.plan.Directory != plan.Directory ||
-				o.plan.Project != plan.Project || o.plan.Title != plan.Title {
+				o.plan.Project != plan.Project || o.plan.Title != plan.Title ||
+				o.plan.AgentParentID != plan.AgentParentID {
 				conflict := fmt.Errorf("%s会话 %s 的多份 JSONL 文件产出相互矛盾的目标（directory/project 不一致），本轮暂缓",
-					WorkBuddyMetadataErrPrefix, fileSessionID)
+					WorkBuddyMetadataErrPrefix, sessionID)
 				o.deferred = true
 				if o.deferErr == nil {
 					o.deferErr = conflict
@@ -295,13 +455,14 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 		result.Messages = append(result.Messages, o.messages...)
 		if o.hasSession {
 			result.Sessions = append(result.Sessions, model.Session{
-				ID:        id,
-				Client:    plan.Client,
-				Directory: plan.Directory,
-				Project:   plan.Project,
-				Title:     plan.Title,
-				FirstTS:   o.firstTS,
-				LastTS:    o.lastTS,
+				ID:            id,
+				Client:        plan.Client,
+				Directory:     plan.Directory,
+				Project:       plan.Project,
+				Title:         plan.Title,
+				AgentParentID: plan.AgentParentID,
+				FirstTS:       o.firstTS,
+				LastTS:        o.lastTS,
 			})
 		}
 		touched[id] = true
@@ -341,6 +502,18 @@ func (c *WorkBuddyCollector) Collect(ctx context.Context, req CollectRequest, lo
 			// Excluded 交 engine 核对；完全无历史行的由 engine 忽略。
 			result.WorkBuddyExcluded = append(result.WorkBuddyExcluded,
 				WorkBuddyExcludedSession{SessionID: id, Reason: perr})
+		}
+		// 子代理会话不在源库元数据中（源库无子代理行）：本轮触达且计划有效的
+		// 子代理按 sessionID 升序追加，供 engine 在同一写事务内写回父关系与归属。
+		subAgentIDs := make([]string, 0, len(touched))
+		for id := range touched {
+			if _, inMeta := metaMap[id]; !inMeta {
+				subAgentIDs = append(subAgentIDs, id)
+			}
+		}
+		sort.Strings(subAgentIDs)
+		for _, id := range subAgentIDs {
+			plans = append(plans, sessions[id].plan)
 		}
 	} else {
 		touchedIDs := make([]string, 0, len(touched))
@@ -486,6 +659,84 @@ func workBuddyPlanFor(metaMap map[string]workbuddySessionMeta, sessionID, jsonlC
 	return plan, nil
 }
 
+// workBuddySubAgentRef 是一份子代理日志的会话身份：父会话 ID 取 subagents 的
+// 父目录名（父关系在源库与行内都不可表达，只能来自路径）；会话 ID 取行内首个
+// 非空 sessionId，缺失时为文件名；文件名另作标题兜底。
+type workBuddySubAgentRef struct {
+	parentSessionID string
+	sessionID       string
+	fileSessionID   string
+}
+
+// workBuddySubAgentTitlePrefix 是子代理会话标题的固定前缀，用于在会话列表中
+// 一眼区分父会话；前缀不占用标题正文的截断宽度。
+const workBuddySubAgentTitlePrefix = "子代理 · "
+
+// workBuddySubAgentTitleMaxWidth 是子代理标题正文的显示宽度上限
+// （runewidth.StringWidth 口径，CJK 单字 2 列），与 DSH 子会话回退标题、
+// AutoClaw 派生标题同口径。
+const workBuddySubAgentTitleMaxWidth = 100
+
+// workBuddySubAgentTitle 构造子代理会话标题：首条 user 消息文本（即父会话
+// 委派给子代理的任务）去首尾空白、折叠连续空白后按显示宽度截断；无有效文本
+// 时用文件名 agent-<hex>。统一加前缀。
+func workBuddySubAgentTitle(firstUserText, agentFileSessionID string) string {
+	body := strings.Join(strings.Fields(firstUserText), " ")
+	if body == "" {
+		body = agentFileSessionID
+	}
+	return workBuddySubAgentTitlePrefix + truncateDisplayWidth(body, workBuddySubAgentTitleMaxWidth)
+}
+
+// workBuddySubAgentPlan 由父会话的有效元数据派生子代理会话的目标归属计划：
+// client/playground/project 继承父计划；directory 为父会话源库 cwd，为空时以
+// 子代理文件首条非空 cwd 兜底（与主会话口径一致，实测两者相同）；标题按
+// workBuddySubAgentTitle；AgentParentID 为父会话 ID。父会话元数据未命中、
+// is_playground 无效或 expert_id 非法时返回错误：调用方将该子代理整组暂缓并
+// 报告，不猜归属。
+func workBuddySubAgentPlan(metaMap map[string]workbuddySessionMeta, ref workBuddySubAgentRef, firstUserText, jsonlCwd, home string) (WorkBuddySessionPlan, error) {
+	parent, err := workBuddyPlanFor(metaMap, ref.parentSessionID, jsonlCwd, home)
+	if err != nil {
+		// 内层错误已带固定前缀；去掉后再包一层，使整条消息只出现一次前缀。
+		reason := strings.TrimPrefix(err.Error(), WorkBuddyMetadataErrPrefix)
+		return WorkBuddySessionPlan{}, fmt.Errorf("%s子代理会话 %s 的父会话 %s 无有效元数据，整组暂缓: %s",
+			WorkBuddyMetadataErrPrefix, ref.sessionID, ref.parentSessionID, reason)
+	}
+	return WorkBuddySessionPlan{
+		SessionID:     ref.sessionID,
+		Client:        parent.Client,
+		Playground:    parent.Playground,
+		Project:       parent.Project,
+		Directory:     parent.Directory,
+		Title:         workBuddySubAgentTitle(firstUserText, ref.fileSessionID),
+		AgentParentID: ref.parentSessionID,
+	}, nil
+}
+
+// workBuddySubAgentIdentityErr 报告子代理日志的会话身份冲突，nil 表示无冲突。
+// 其一是同一文件出现多个不同非空 sessionId——按任一值归属都会把另一身份的
+// 消息混写进同一会话，不判定归属；其二是最终 sessionID（行内首个非空
+// sessionId，缺失时文件名兜底）撞源库主会话 ID——有效主会话（含撞自身父
+// 会话与自指）与已删除主会话一并命中：以主会话 ID 产出子代理行会污染主会话
+// 的消息、会话行与历史归属，也不复活已删除 ID。
+// 两种冲突都由调用方按既有冲突语义整组暂缓并经 PartialErr 报告；全扫（即便
+// 本轮缺失被撞主会话的日志）与 ChangedFile 增量共用本判定，口径一致。
+func workBuddySubAgentIdentityErr(hints workBuddyFileHints, sessionID string, metaMap map[string]workbuddySessionMeta, deletedIDs map[string]struct{}) error {
+	if hints.otherSessionID != "" {
+		return fmt.Errorf("%s子代理文件内出现多个不同 sessionId（%s、%s），会话身份无法唯一判定，整组暂缓",
+			WorkBuddyMetadataErrPrefix, hints.firstSessionID, hints.otherSessionID)
+	}
+	if _, hit := metaMap[sessionID]; hit {
+		return fmt.Errorf("%s子代理会话 %s 的 sessionId 撞源库主会话（含父会话自身），不覆盖主会话，整组暂缓",
+			WorkBuddyMetadataErrPrefix, sessionID)
+	}
+	if _, hit := deletedIDs[sessionID]; hit {
+		return fmt.Errorf("%s子代理会话 %s 的 sessionId 撞源库已删除主会话，不复活该 ID，整组暂缓",
+			WorkBuddyMetadataErrPrefix, sessionID)
+	}
+	return nil
+}
+
 // workBuddyCustomLocalModelPrefix 是会话日志 providerData.requestModelId 中
 // 用户本地自定义模型请求的固定前缀，前缀之后就是 models.json 的条目 id；
 // 内置模型与企业网关模型（custom: 等）不带该前缀。
@@ -517,6 +768,7 @@ func workBuddyProvider(modelID, requestModelID string, mapping map[string]string
 // provider 先按 requestModelId 判定来源再查 models.json，见 workBuddyProvider。
 // total: usage.TotalTokens 原样保留，缺失时回退 input+output。
 // fresh = max(0, input - cache_read)（无 cache_create、无 reasoning）。
+// AgentParentID 取计划值：子代理消息填父会话 ID，主会话保持空串。
 func workBuddyMessage(fileSessionID string, in workbuddyParsedMessage, modelMapping map[string]string, plan WorkBuddySessionPlan) model.Message {
 	total := in.TotalTokens
 	if total == 0 {
@@ -526,6 +778,7 @@ func workBuddyMessage(fileSessionID string, in workbuddyParsedMessage, modelMapp
 	return model.Message{
 		ID:                in.ID,
 		SessionID:         fileSessionID,
+		AgentParentID:     plan.AgentParentID,
 		Client:            plan.Client,
 		Date:              workbuddyTsMsToDate(in.Timestamp),
 		TS:                in.Timestamp,
@@ -543,8 +796,8 @@ func workBuddyMessage(fileSessionID string, in workbuddyParsedMessage, modelMapp
 	}
 }
 
-// scanWorkBuddyJSONL 三层路径扫描 projects/*/*.jsonl
-// 跳过 */subagents/*.jsonl（子代理日志，首版不采集）
+// scanWorkBuddyJSONL 扫描 projects/*/*.jsonl（主会话日志），并受控进入
+// <项目>/<会话>/subagents/agent-*.jsonl（子代理日志）；其他深度不进入。
 func scanWorkBuddyJSONL(projectsDir string) ([]string, error) {
 	return scanWorkBuddyJSONLContext(context.Background(), projectsDir)
 }
@@ -574,6 +827,9 @@ func scanWorkBuddyJSONLContext(ctx context.Context, projectsDir string) ([]strin
 		return nil, fmt.Errorf("读取 projects_dir 失败: %w", err)
 	}
 	files := make([]string, 0)
+	// 受控进入的候选：<项目>/<会话>/subagents 目录，主会话文件收完后统一枚举，
+	// 保证返回列表主会话文件在前、子代理文件在后。
+	var subAgentDirs []string
 	for _, projectEntry := range projectEntries {
 		if err := ctx.Err(); err != nil {
 			return files, err
@@ -583,7 +839,7 @@ func scanWorkBuddyJSONLContext(ctx context.Context, projectsDir string) ([]strin
 		if statErr != nil {
 			return nil, fmt.Errorf("访问 WorkBuddy 项目目录 %s 失败: %w", projectPath, statErr)
 		}
-		if !projectInfo.IsDir() || projectEntry.Name() == "subagents" {
+		if !projectInfo.IsDir() {
 			continue
 		}
 		entries, readErr := os.ReadDir(projectPath)
@@ -593,6 +849,10 @@ func scanWorkBuddyJSONLContext(ctx context.Context, projectsDir string) ([]strin
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
 				return files, err
+			}
+			if entry.IsDir() {
+				subAgentDirs = append(subAgentDirs, filepath.Join(projectPath, entry.Name(), workBuddySubAgentDirName))
+				continue
 			}
 			if filepath.Ext(entry.Name()) != ".jsonl" {
 				continue
@@ -607,6 +867,56 @@ func scanWorkBuddyJSONLContext(ctx context.Context, projectsDir string) ([]strin
 			}
 		}
 	}
+	// 受控进入：只收 subagents/ 本层的 agent-*.jsonl，不递归更深层。
+	for _, dir := range subAgentDirs {
+		if err := ctx.Err(); err != nil {
+			return files, err
+		}
+		subFiles, err := scanWorkBuddySubAgentDir(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, subFiles...)
+	}
+	return files, nil
+}
+
+// scanWorkBuddySubAgentDir 受控枚举一个 <项目>/<会话>/subagents 目录：只收本层
+// agent-*.jsonl 常规文件（文件名判定与 workBuddySubAgentPath 同源），不进入
+// agent-xxx/tool-results/ 等更深层。目录不存在或不是目录视为无子代理日志，
+// 不报错；其他访问失败按部分失败返回。
+func scanWorkBuddySubAgentDir(ctx context.Context, subagentsDir string) ([]string, error) {
+	info, err := os.Stat(subagentsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("访问 WorkBuddy 子代理目录 %s 失败: %w", subagentsDir, err)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(subagentsDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 WorkBuddy 子代理目录 %s 失败: %w", subagentsDir, err)
+	}
+	var files []string
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return files, err
+		}
+		if !isWorkBuddySubAgentFileName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(subagentsDir, entry.Name())
+		fileInfo, statErr := os.Stat(path)
+		if statErr != nil {
+			return nil, fmt.Errorf("访问 WorkBuddy 子代理 JSONL %s 失败: %w", path, statErr)
+		}
+		if fileInfo.Mode().IsRegular() {
+			files = append(files, path)
+		}
+	}
 	return files, nil
 }
 
@@ -617,6 +927,7 @@ type workbuddyMessage struct {
 	Role         string                 `json:"role"`
 	SessionID    string                 `json:"sessionId"`
 	Cwd          string                 `json:"cwd"`
+	Content      json.RawMessage        `json:"content"`
 	ProviderData *workbuddyProviderData `json:"providerData"`
 }
 
@@ -665,6 +976,20 @@ func parseWorkBuddyJSONL(path string, logger *slog.Logger) ([]workbuddyParsedMes
 type workBuddyFileStatus struct {
 	FileScanStatus
 	empty bool
+	// hints 是文件级附加事实，供子代理会话身份与标题回退使用：首个非空
+	// sessionId（任何可解析行，与消息过滤无关）与首条 role=user 消息的文本。
+	hints workBuddyFileHints
+}
+
+// workBuddyFileHints 见 workBuddyFileStatus.hints。
+type workBuddyFileHints struct {
+	firstSessionID string
+	firstUserText  string
+	// otherSessionID 是 firstSessionID 之外出现的另一个不同非空 sessionId
+	//（任取首个）：同一文件出现多个不同 sessionId 时，子代理会话身份无法
+	// 唯一判定，Collect 层据此整组暂缓、不混写；主会话分支不消费该事实
+	//（ID 关联基于文件名，与内容 sessionId 解耦）。
+	otherSessionID string
 }
 
 // parseWorkBuddyJSONLContext 解析 WorkBuddy JSONL，提取「带 usage 的 assistant
@@ -717,6 +1042,19 @@ func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.L
 		// 无 usage 的 assistant 等），与消息过滤无关。
 		if fileCwd == "" && msg.Cwd != "" {
 			fileCwd = msg.Cwd
+		}
+
+		// 文件级首个非空 sessionId（与另一个不同的非空 sessionId）与首条带
+		// 文本的 user 消息：结构性过滤之前收集，任何可解析的原生 JSON 行都参与。
+		if msg.SessionID != "" {
+			if status.hints.firstSessionID == "" {
+				status.hints.firstSessionID = msg.SessionID
+			} else if status.hints.otherSessionID == "" && msg.SessionID != status.hints.firstSessionID {
+				status.hints.otherSessionID = msg.SessionID
+			}
+		}
+		if status.hints.firstUserText == "" && msg.Role == "user" {
+			status.hints.firstUserText = workBuddyUserText(msg.Content)
 		}
 
 		// 只处理 assistant 且能提取到 usage 的消息（结构性过滤，不计坏行）
@@ -777,6 +1115,36 @@ func parseWorkBuddyJSONLContext(ctx context.Context, path string, logger *slog.L
 	}
 	outcome.fillStatus(&status.FileScanStatus)
 	return messages, fileCwd, status, nil
+}
+
+// workBuddyUserText 归一 user 行 content 的双形态：实测为 [{type:"input_text",
+// text}] 内容块数组，同时兼容纯字符串与 type=text 的块。块数组取首个带非空
+// 文本的 input_text/text 块；字符串与块的纯空白文本、未知形态（null/数字/
+// 对象/无文本块）均返回空串。
+func workBuddyUserText(content json.RawMessage) string {
+	if len(content) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(content, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(content, &blocks); err != nil {
+		return ""
+	}
+	for _, b := range blocks {
+		if (b.Type == "input_text" || b.Type == "text") && strings.TrimSpace(b.Text) != "" {
+			return b.Text
+		}
+	}
+	return ""
 }
 
 // extractWorkBuddyModel 提取模型名

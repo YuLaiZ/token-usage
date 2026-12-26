@@ -433,6 +433,13 @@ func (a *Analyzer) setupFromConfig(cfg *config.Config, debounceDuration time.Dur
 				return collector.ClaudeCoworkRoots(home, runtime.GOOS, os.Getenv)
 			})
 		}
+		if jc.name == "workbuddy" {
+			// 受控判定根：watcher 事件与重枚举只放行两层主会话日志与合法子代理
+			// 日志，与全扫、ChangedFile 共用 collector.WorkBuddyCollectableJSONLPath；
+			// 不再对任意深度的 .jsonl 恒放行（子代理日志此前被当作无元数据会话
+			// 反复重放报错）。
+			watcher.SetWorkBuddyProjectsRoot(dir)
+		}
 		a.addWatcher(watcher)
 	}
 

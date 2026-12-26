@@ -198,6 +198,11 @@ type WorkBuddySessionPlan struct {
 	// 文件首条非空 cwd，两者皆空则 directory/project 允许为空（engine 不做
 	// 历史兜底，也不与 collector 产出的 session 行冲突）。
 	HasJSONL bool
+	// AgentParentID 是子代理会话的父会话 id（WorkBuddy 取 subagents 目录的父
+	// 目录名）；主会话为空。engine 的家族合并按它写回 messages/sessions 的
+	// agent_parent_id，历史行删后重写时不丢失父关系；与 sessions.parent_id
+	// （fork/分页语义）相互独立。
+	AgentParentID string
 	// FirstTS/LastTS 是本轮 JSONL 触达的时间区间；仅历史会话（无 JSONL 数据）
 	// 均为 0，engine 合并时只消费家族历史行的时间区间。
 	FirstTS int64

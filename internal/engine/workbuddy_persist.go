@@ -326,6 +326,35 @@ func mergeWorkBuddySession(plan collector.WorkBuddySessionPlan, msgRows []model.
 			}
 		}
 	}
+	// 有效 agent_parent_id（子代理会话的父会话 id）：计划值优先——子代理计划由
+	// 本轮 JSONL 触达派生，总是携带父关系；计划为空时（仅历史刷新）保留家族
+	// 历史行已有的父关系：目标侧会话行优先，其次任一会话行，再次消息行。家族
+	// 合并删行重写，不显式携带就会把父关系清空。
+	agentParent := plan.AgentParentID
+	if agentParent == "" {
+		for _, s := range sortedSess {
+			if s.Client == target && s.AgentParentID != "" {
+				agentParent = s.AgentParentID
+				break
+			}
+		}
+		if agentParent == "" {
+			for _, s := range sortedSess {
+				if s.AgentParentID != "" {
+					agentParent = s.AgentParentID
+					break
+				}
+			}
+		}
+		if agentParent == "" {
+			for _, m := range msgRows {
+				if m.AgentParentID != "" {
+					agentParent = m.AgentParentID
+					break
+				}
+			}
+		}
+	}
 	// 有效 project：playground 恒空；非 playground 按有效 directory 重算
 	//（与 collector 计划自洽；目录历史兜底时以兜底目录为准）。
 	project := plan.Project
@@ -361,6 +390,7 @@ func mergeWorkBuddySession(plan collector.WorkBuddySessionPlan, msgRows []model.
 		merged = append(merged, model.Message{
 			ID:                attr.ID,
 			SessionID:         plan.SessionID,
+			AgentParentID:     agentParent,
 			Client:            target,
 			Date:              attr.Date,
 			TS:                attr.TS,
@@ -424,14 +454,15 @@ func mergeWorkBuddySession(plan collector.WorkBuddySessionPlan, msgRows []model.
 		plan:     plan,
 		messages: merged,
 		session: model.Session{
-			ID:        plan.SessionID,
-			Client:    target,
-			Directory: directory,
-			Project:   project,
-			Title:     title,
-			ParentID:  targetParent,
-			FirstTS:   firstTS,
-			LastTS:    lastTS,
+			ID:            plan.SessionID,
+			Client:        target,
+			Directory:     directory,
+			Project:       project,
+			Title:         title,
+			ParentID:      targetParent,
+			AgentParentID: agentParent,
+			FirstTS:       firstTS,
+			LastTS:        lastTS,
 		},
 		hasSessionRow:   len(sessRows) > 0,
 		hasMessages:     len(msgRows) > 0,
@@ -527,7 +558,7 @@ func workBuddyMergeChanged(plan collector.WorkBuddySessionPlan, merge workBuddyS
 }
 
 func workBuddyMessageEqual(a, b model.Message) bool {
-	return a.ID == b.ID && a.SessionID == b.SessionID && a.Client == b.Client &&
+	return a.ID == b.ID && a.SessionID == b.SessionID && a.AgentParentID == b.AgentParentID && a.Client == b.Client &&
 		a.Date == b.Date && a.TS == b.TS && a.Model == b.Model && a.Provider == b.Provider &&
 		a.RouterProvider == b.RouterProvider && a.RouterModel == b.RouterModel && a.RouterName == b.RouterName &&
 		a.Directory == b.Directory && a.Project == b.Project &&
@@ -538,15 +569,17 @@ func workBuddyMessageEqual(a, b model.Message) bool {
 }
 
 func workBuddySessionEqual(a, b model.Session) bool {
-	return a.ID == b.ID && a.Client == b.Client && a.Directory == b.Directory &&
+	return a.ID == b.ID && a.Client == b.Client && a.Directory == b.Directory && a.AgentParentID == b.AgentParentID &&
 		a.Project == b.Project && a.Title == b.Title && a.ParentID == b.ParentID &&
 		a.FirstTS == b.FirstTS && a.LastTS == b.LastTS
 }
 
 // verify 在提交前校验：计划会话的家族内不存在目标 client 之外的残留行
 // （messages 与 sessions）、消息与会话行的 project 已收敛到计划语义（playground
-// 恒空、非 playground 为 projectBase(会话 directory)）、且存在目标消息行的
-// 会话必有目标 client 的会话行（关联完整）。
+// 恒空、非 playground 为 projectBase(会话 directory)）、消息与会话行的
+// agent_parent_id 与计划一致（计划为空时沿用目标侧会话行已有父关系，与合并
+// 语义一致；子代理父关系不被合并清空），且存在目标消息行的会话必有目标
+// client 的会话行（关联完整）。
 func (p *workBuddyPersistPlan) verify(ctx context.Context, tx *sql.Tx) error {
 	if p == nil {
 		return nil
@@ -571,13 +604,23 @@ func (p *workBuddyPersistPlan) verify(ctx context.Context, tx *sql.Tx) error {
 		}
 		targetSessDirs := make(map[string]string, len(batch))
 		hasTargetSess := make(map[string]bool, len(batch))
+		// 父关系目标值与合并语义一致：计划值优先；计划为空（仅历史刷新）时沿用
+		// 目标侧会话行已有的父关系——合并会保留它，不得反向判定为残留。
+		targetAgentParent := make(map[string]string, len(batch))
 		for _, s := range sess {
 			plan := p.byID[s.ID]
 			if s.Client != plan.Client {
 				return fmt.Errorf("会话 %s 存在家族残留会话行 client=%q（目标 %q）", s.ID, s.Client, plan.Client)
 			}
+			if plan.AgentParentID != "" && s.AgentParentID != plan.AgentParentID {
+				return fmt.Errorf("会话 %s 的会话行 agent_parent_id=%q 与计划不一致（目标 %q）", s.ID, s.AgentParentID, plan.AgentParentID)
+			}
 			hasTargetSess[s.ID] = true
 			targetSessDirs[s.ID] = s.Directory
+			targetAgentParent[s.ID] = plan.AgentParentID
+			if targetAgentParent[s.ID] == "" {
+				targetAgentParent[s.ID] = s.AgentParentID
+			}
 		}
 		hasTargetMsgs := make(map[string]bool)
 		for _, m := range msgs {
@@ -596,6 +639,13 @@ func (p *workBuddyPersistPlan) verify(ctx context.Context, tx *sql.Tx) error {
 			}
 			if m.Project != wantProject {
 				return fmt.Errorf("会话 %s 消息 %s project=%q 未收敛到目标 %q", m.SessionID, m.ID, m.Project, wantProject)
+			}
+			wantParent := plan.AgentParentID
+			if wantParent == "" {
+				wantParent = targetAgentParent[m.SessionID]
+			}
+			if m.AgentParentID != wantParent {
+				return fmt.Errorf("会话 %s 消息 %s agent_parent_id=%q 未收敛到目标 %q", m.SessionID, m.ID, m.AgentParentID, wantParent)
 			}
 		}
 		// 关联完整性：有目标消息行的会话必须有目标会话行。

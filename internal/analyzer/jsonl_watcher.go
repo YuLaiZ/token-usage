@@ -54,12 +54,18 @@ type JSONLWatcher struct {
 	// 运行期动态接管后经 coworkRootsRefresh 刷新。
 	coworkRoots        []string
 	coworkRootsRefresh func() []string
-	debounce           *Debounce
-	submit             MonitorSubmitFunc // 向 Analyzer 上报请求（不直接持有 ExecuteFunc）
-	signalReady        func()            // Analyzer 预置的就绪回调（Walk+watch 注册后调用恰好一次）
-	signalFailure      func(error)       // 初始化失败回调；与 signalReady 共享一次性计数
-	logger             *slog.Logger
-	watcher            *fsnotify.Watcher
+	// workBuddyProjectsDir 是 WorkBuddy 的采集根（projects_dir）：设置后 .jsonl
+	// 事件与重枚举只放行根下两层主会话日志与合法子代理日志（与全扫、
+	// ChangedFile 同口径，见 collector.WorkBuddyCollectableJSONLPath）。未设置时
+	// 维持「根内全部 .jsonl 放行」（仅供直接构造 watcher 的测试；生产装配总会
+	// 设置）。目录监听的递归注册不受影响。
+	workBuddyProjectsDir string
+	debounce             *Debounce
+	submit               MonitorSubmitFunc // 向 Analyzer 上报请求（不直接持有 ExecuteFunc）
+	signalReady          func()            // Analyzer 预置的就绪回调（Walk+watch 注册后调用恰好一次）
+	signalFailure        func(error)       // 初始化失败回调；与 signalReady 共享一次性计数
+	logger               *slog.Logger
+	watcher              *fsnotify.Watcher
 	// errCh 是 watcher 级致命错误的来源通道：构造时绑定后端真实 Errors；测试可在
 	// Run 前替换为只读注入通道，从 Run 入口验证错误传播与退出路径，不写入真实后端。
 	errCh <-chan error
@@ -420,6 +426,14 @@ func (w *JSONLWatcher) SetClaudeCoworkRoots(roots []string, refresh func() []str
 	w.coworkRootsRefresh = refresh
 }
 
+// SetWorkBuddyProjectsRoot 设置 WorkBuddy 的采集根：.jsonl 事件与重枚举只放行
+// 根下两层主会话日志与 <项目>/<会话>/subagents/agent-*.jsonl，tool-results/、
+// 非 agent- 前缀的三级文件等不再触发增量采集（与全扫、ChangedFile 同一判定）。
+// 只有一个强根，无需刷新函数。须在 Run 前调用；未设置时全部放行。
+func (w *JSONLWatcher) SetWorkBuddyProjectsRoot(root string) {
+	w.workBuddyProjectsDir = root
+}
+
 // refreshRoots 刷新 agent 与 Cowork 两套采集根（动态接管后调用）。
 func (w *JSONLWatcher) refreshRoots() {
 	w.refreshAgentRoots()
@@ -429,11 +443,17 @@ func (w *JSONLWatcher) refreshRoots() {
 }
 
 // collectableJSONLPath 报告 .jsonl 事件路径是否属于该 client 的采集范围。
-// 非 claude client 维持原有「根范围内全部 .jsonl」语义；claude 的 subagents
-// 子树只放行受控布局下的 agent transcript（与全扫和 ChangedFile 的
+// workbuddy 设置采集根后只放行两层主会话日志与合法子代理日志（与全扫和
+// ChangedFile 的 collector.WorkBuddyCollectableJSONLPath 同口径）；claude 的
+// subagents 子树只放行受控布局下的 agent transcript（与全扫和 ChangedFile 的
 // collector.IsClaudeAgentTranscriptInRoots 同口径），journal.jsonl 等非受控
-// 文件不再触发增量采集；主 transcript（采集根内非 subagents 子树）恒放行。
+// 文件不再触发增量采集，主 transcript（采集根内非 subagents 子树）恒放行；
+// 其余 client（及未设置采集根的 workbuddy，仅供测试直接构造）维持「根范围内
+// 全部 .jsonl」语义。
 func (w *JSONLWatcher) collectableJSONLPath(path string) bool {
+	if w.clientName == "workbuddy" && w.workBuddyProjectsDir != "" {
+		return collector.WorkBuddyCollectableJSONLPath(w.workBuddyProjectsDir, path)
+	}
 	if w.clientName != "claude" {
 		return true
 	}
